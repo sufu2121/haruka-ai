@@ -1,0 +1,13 @@
+{
+  "name": "haruka-ai",
+  "version": "1.0.0",
+  "description": "はるか (Haruka) — Bilingual Japanese & English AI Speaking Partner by SIWOL",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

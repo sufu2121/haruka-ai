@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>はるか</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%231D1D1F'/%3E%3Ctext x='32' y='43' text-anchor='middle' font-size='30' font-weight='700' fill='%23FFFFFF' font-family='sans-serif'%3Eは%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css" />
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app">
+    <!-- Minimal Apple-style Top Bar -->
+    <header class="header">
+      <div class="header-inner">
+        <div class="partner-header">
+          <span class="header-avatar" id="headerAvatar">🎧</span>
+          <div>
+            <div class="header-name" id="headerName">렌 (レン)</div>
+            <div class="header-sub" id="headerSub">도쿄 친구 · 반말</div>
+          </div>
+        </div>
+        <div class="header-actions">
+          <div class="lang-switch" id="langSwitch" role="group" aria-label="대화 언어 선택">
+            <button class="lang-btn active" data-lang="ja" type="button">🇯🇵 일본어</button>
+            <button class="lang-btn" data-lang="en" type="button">🇺🇸 영어</button>
+          </div>
+          <button id="btnReset" class="icon-btn" type="button" title="새 대화">↺</button>
+          <button id="btnSettings" class="icon-btn" type="button" title="설정">
+            ⚙️<span id="apiDot" class="api-dot"></span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Single-Column Gemini-style Chat Stream -->
+    <main class="chat-scroll" id="chatScroll">
+      <div class="chat-column" id="chatMessages"></div>
+    </main>
+
+    <!-- Bottom Dock: 6 Persona Pills + Gemini Floating Input -->
+    <footer class="bottom-dock">
+      <div class="dock-inner">
+        <div class="persona-bar" id="personaBar" role="tablist" aria-label="대화 상대 선택"></div>
+
+        <form id="chatForm" class="input-pill">
+          <input
+            id="chatInput"
+            type="text"
+            class="chat-input"
+            maxlength="1000"
+            placeholder="일본어로 편하게 말해 보세요..."
+            autocomplete="off"
+          />
+          <button id="btnMicStart" class="mic-btn" type="button" title="말하기 시작">🎙️ 시작</button>
+          <button id="btnMicStop" class="mic-btn stop" type="button" title="말하기 끝" disabled>⏹️ 끝</button>
+          <button id="btnSend" class="send-circle" type="submit" aria-label="전송">↑</button>
+        </form>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Clean Apple Settings Sheet -->
+  <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>설정</h2>
+        <button id="btnCloseSettings" class="close-btn" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="siwol-brand">SIWOL</div>
+        <div class="field">
+          <div class="field-label-row">
+            <label for="inputApiKey">Gemini API 키</label>
+            <a class="apikey-link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer">
+              🔑 무료 키 발급받기 ↗
+            </a>
+          </div>
+          <input id="inputApiKey" type="password" placeholder="AIza... (Google AI Studio에서 복사해 붙여넣기)" autocomplete="off" />
+          <small>내 브라우저에만 저장되며, 서버 혼잡 시 4개 고속 모델로 자동 우회합니다.</small>
+        </div>
+
+        <div class="field">
+          <label for="selectModel">우선 사용 모델</label>
+          <select id="selectModel">
+            <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite (추천 · 초고속 0.5초)</option>
+            <option value="gemini-3.6-flash">Gemini 3.6 Flash (고성능 · 2초)</option>
+            <option value="gemini-3.5-flash">Gemini 3.5 Flash (균형 · 2.4초)</option>
+            <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite (경량 · 1초)</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="rangeSpeed">말하기 속도 <strong id="speedVal">1.15x</strong></label>
+          <input id="rangeSpeed" type="range" min="0.8" max="1.6" step="0.05" value="1.15" />
+        </div>
+
+        <label class="switch-row">
+          <span>AI 대답 자동으로 읽어주기</span>
+          <input type="checkbox" id="toggleAutoSpeak" />
+        </label>
+
+        <label class="switch-row">
+          <span>한국어 해석 함께 보기</span>
+          <input type="checkbox" id="toggleMeaning" checked />
+        </label>
+
+        <div id="voicevoxSection">
+          <label class="switch-row">
+            <span>VOICEVOX 로컬 음성 우선 사용</span>
+            <input type="checkbox" id="toggleVoicevox" checked />
+          </label>
+          <div id="vvStatus" class="vv-note"></div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button id="btnSaveSettings" class="primary-btn" type="button">저장</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/data/personas.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
