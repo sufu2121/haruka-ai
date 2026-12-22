@@ -945,6 +945,43 @@ const CHAT_RESPONSE_SCHEMA = {
   }
 };
 
+function buildChatResponseSchema({ hasAudio, includeReading, includeSuggestions }) {
+  const replyProps = {
+    jp: { type: 'STRING' },
+    ko: { type: 'STRING' }
+  };
+  const replyReq = ['jp', 'ko'];
+  if (includeReading) {
+    replyProps.reading = { type: 'STRING' };
+    replyReq.push('reading');
+  }
+
+  const rootProps = {
+    check: CHAT_RESPONSE_SCHEMA.properties.check,
+    reply: {
+      type: 'OBJECT',
+      required: replyReq,
+      properties: replyProps
+    }
+  };
+  const rootReq = ['check', 'reply'];
+
+  if (hasAudio) {
+    rootProps.userTranscript = { type: 'STRING' };
+    rootReq.unshift('userTranscript');
+  }
+  if (includeSuggestions) {
+    rootProps.suggestions = { type: 'ARRAY', items: { type: 'STRING' } };
+    rootReq.push('suggestions');
+  }
+
+  return {
+    type: 'OBJECT',
+    required: rootReq,
+    properties: rootProps
+  };
+}
+
 const TRANSCRIBE_RESPONSE_SCHEMA = {
   type: 'OBJECT',
   required: ['transcript'],
@@ -1494,6 +1531,8 @@ async function handleApi(req, res, parsedUrl) {
 
     const lang = body.lang === 'en' ? 'en' : 'ja';
     const level = ['beginner', 'intermediate', 'native'].includes(body.level) ? body.level : 'intermediate';
+    const includeReading = body.includeReading !== false;
+    const includeSuggestions = body.includeSuggestions !== false;
     const preferred = resolveValidModel(body.model || savedConfig.model);
     const modelChain = [preferred, ...FAST_MODELS].filter((m, idx, arr) => arr.indexOf(m) === idx);
     const attempts = [...modelChain, modelChain[0]];
@@ -1508,14 +1547,19 @@ async function handleApi(req, res, parsedUrl) {
     const t0 = Date.now();
     const audioPart = audio ? { inlineData: { mimeType: audio.mimeType, data: audio.audioBase64 } } : null;
     const contents = buildGeminiContents(body.history, rawMsg, audioPart);
+    const responseSchema = buildChatResponseSchema({
+      hasAudio: Boolean(audio),
+      includeReading,
+      includeSuggestions
+    });
 
     const { parsedJson, modelUsed } = await callGeminiJsonWithFailover({
       models: attempts,
       systemInstruction,
       contents,
-      responseSchema: CHAT_RESPONSE_SCHEMA,
+      responseSchema,
       temperature: 0.75,
-      maxOutputTokens: 840,
+      maxOutputTokens: audio ? 760 : 620,
       timeoutMs: audio ? 12000 : 9000,
       apiKey
     });

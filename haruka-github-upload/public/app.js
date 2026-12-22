@@ -35,8 +35,10 @@
       en: 'en_friend_alex'
     },
     autoSpeak: true,
-    voiceAutoSend: true,
+    voiceAutoSend: false,
+    useAiVoice: false,
     autoSpeakMigratedV2: true,
+    voiceDefaultMigratedV3: true,
     showReading: true,
     showTopicChips: true,
     showMeaning: true,
@@ -266,7 +268,14 @@
         state.autoSpeak = true;
         state.autoSpeakMigratedV2 = true;
       }
-      if (typeof localState.voiceAutoSend === 'boolean') state.voiceAutoSend = localState.voiceAutoSend;
+      if (localState.voiceDefaultMigratedV3) {
+        if (typeof localState.voiceAutoSend === 'boolean') state.voiceAutoSend = localState.voiceAutoSend;
+        if (typeof localState.useAiVoice === 'boolean') state.useAiVoice = localState.useAiVoice;
+      } else {
+        state.voiceAutoSend = false;
+        state.useAiVoice = false;
+        state.voiceDefaultMigratedV3 = true;
+      }
       if (typeof localState.showReading === 'boolean') state.showReading = localState.showReading;
       if (typeof localState.showTopicChips === 'boolean') state.showTopicChips = localState.showTopicChips;
       if (typeof localState.showMeaning === 'boolean') state.showMeaning = localState.showMeaning;
@@ -513,6 +522,8 @@
         anonId: getAnonId(),
         lang: targetLang,
         level: state.level || 'intermediate',
+        includeReading: state.showReading !== false,
+        includeSuggestions: state.showTopicChips !== false,
         apiKey: config.apiKey || '',
         model: config.model || VALID_MODELS[0],
         persona: targetPersona,
@@ -874,6 +885,7 @@
     if (userWantsRecording || isTranscribing) return;
     stopAudio();
 
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     const canGeminiAudio = Boolean(
       config.hasApiKey &&
       navigator.mediaDevices &&
@@ -881,14 +893,15 @@
       typeof window.MediaRecorder !== 'undefined'
     );
 
-    if (canGeminiAudio) {
+    // Default: ultra-fast live Web Speech API (streams words live into input with 0ms wait).
+    // Use Gemini Audio only if user explicitly enabled it in Settings OR browser lacks SpeechRecognition (e.g. some mobile browsers).
+    if ((!SR || state.useAiVoice) && canGeminiAudio) {
       startGeminiAudioMic();
       return;
     }
 
-    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) {
-      showToast('⚙️ API 키를 연결하면 모바일/PC 모두에서 AI 고성능 음성인식을 쓸 수 있어요.');
+      showToast('⚙️ API 키를 연결하면 모바일/PC 모두에서 음성인식을 쓸 수 있어요.');
       return;
     }
 
@@ -900,7 +913,7 @@
     recordStartedAt = Date.now();
     updateMicButtons();
     launchRecognitionSession();
-    showToast('🎙️ 녹음 시작! 다 말한 뒤 [⏹️ 끝]을 눌러 주세요.');
+    showToast('🎙️ 녹음 시작! 말하는 대로 바로 입력돼요. 끝나면 [⏹️ 끝]을 눌러 주세요.');
   }
 
   function stopMic() {
@@ -928,7 +941,13 @@
       try { recognition.stop(); } catch (_) {}
     }
     const finalVal = ($('#chatInput').value || micLiveText || micConfirmedText).trim();
-    if (finalVal) $('#chatInput').value = finalVal;
+    if (finalVal) {
+      $('#chatInput').value = finalVal;
+      if (state.voiceAutoSend) {
+        sendMessage(finalVal);
+        return;
+      }
+    }
     $('#chatInput').focus();
   }
 
@@ -943,7 +962,9 @@
     $('#speedVal').textContent = `${r.toFixed(2)}x`;
     $('#toggleAutoSpeak').checked = Boolean(state.autoSpeak);
     const vas = $('#toggleVoiceAutoSend');
-    if (vas) vas.checked = state.voiceAutoSend !== false;
+    if (vas) vas.checked = Boolean(state.voiceAutoSend);
+    const aiv = $('#toggleAiVoice');
+    if (aiv) aiv.checked = Boolean(state.useAiVoice);
     const rd = $('#toggleReading');
     if (rd) rd.checked = state.showReading !== false;
     const tc = $('#toggleTopicChips');
@@ -981,11 +1002,14 @@
     state.autoSpeak = $('#toggleAutoSpeak').checked;
     const vas = $('#toggleVoiceAutoSend');
     if (vas) state.voiceAutoSend = vas.checked;
+    const aiv = $('#toggleAiVoice');
+    if (aiv) state.useAiVoice = aiv.checked;
     const rd = $('#toggleReading');
     if (rd) state.showReading = rd.checked;
     const tc = $('#toggleTopicChips');
     if (tc) state.showTopicChips = tc.checked;
     state.autoSpeakMigratedV2 = true;
+    state.voiceDefaultMigratedV3 = true;
     state.showMeaning = $('#toggleMeaning').checked;
     await saveState();
 
