@@ -28,12 +28,17 @@
 
   const state = {
     lang: 'ja',
+    level: 'intermediate',
     activePersonaId: 'friend_ren',
     activePersonaByLang: {
       ja: 'friend_ren',
       en: 'en_friend_alex'
     },
-    autoSpeak: false,
+    autoSpeak: true,
+    voiceAutoSend: true,
+    autoSpeakMigratedV2: true,
+    showReading: true,
+    showTopicChips: true,
     showMeaning: true,
     conversations: {}
   };
@@ -57,6 +62,15 @@
   let micRestartTimer = null;
   let micConfirmedText = '';
   let micLiveText = '';
+
+  // Gemini AI Audio Recorder (High-Accuracy STT for Mobile & Desktop)
+  let mediaRecorder = null;
+  let mediaStream = null;
+  let audioChunks = [];
+  let recordTimerInterval = null;
+  let recordStartedAt = 0;
+  let isTranscribing = false;
+  let micMode = 'none'; // 'gemini' | 'webspeech' | 'none'
 
   let sendingPersonaId = null;
   let chatAbortController = null;
@@ -111,7 +125,13 @@
         } else if (m.role === 'ai') {
           const jp = String(m.jp || '').trim();
           if (!jp) continue;
-          clean.push({ role: 'ai', jp, ko: String(m.ko || '').trim() });
+          clean.push({
+            role: 'ai',
+            jp,
+            reading: String(m.reading || '').trim(),
+            ko: String(m.ko || '').trim(),
+            suggestions: Array.isArray(m.suggestions) ? m.suggestions.filter(Boolean).slice(0, 3) : []
+          });
         }
       }
       while (clean.length > 0 && clean[clean.length - 1].role === 'user') {
@@ -126,7 +146,13 @@
     if (!state.conversations[personaId] || state.conversations[personaId].length === 0) {
       const p = getPersona(personaId, lang);
       state.conversations[personaId] = [
-        { role: 'ai', jp: p.defaultOpening.jp, ko: p.defaultOpening.ko }
+        {
+          role: 'ai',
+          jp: p.defaultOpening.jp,
+          reading: p.defaultOpening.reading || '',
+          ko: p.defaultOpening.ko,
+          suggestions: Array.isArray(p.defaultOpening.suggestions) ? p.defaultOpening.suggestions : []
+        }
       ];
     }
     return state.conversations[personaId];
@@ -227,13 +253,22 @@
 
     if (localState) {
       if (localState.lang === 'en' || localState.lang === 'ja') state.lang = localState.lang;
+      if (['beginner', 'intermediate', 'native'].includes(localState.level)) state.level = localState.level;
       if (localState.activePersonaByLang && typeof localState.activePersonaByLang === 'object') {
         state.activePersonaByLang = { ...state.activePersonaByLang, ...localState.activePersonaByLang };
       }
       const list = getPersonas(state.lang);
       const preferred = localState.activePersonaId || state.activePersonaByLang[state.lang];
       state.activePersonaId = list.some((p) => p.id === preferred) ? preferred : list[0].id;
-      if (typeof localState.autoSpeak === 'boolean') state.autoSpeak = localState.autoSpeak;
+      if (localState.autoSpeakMigratedV2) {
+        if (typeof localState.autoSpeak === 'boolean') state.autoSpeak = localState.autoSpeak;
+      } else {
+        state.autoSpeak = true;
+        state.autoSpeakMigratedV2 = true;
+      }
+      if (typeof localState.voiceAutoSend === 'boolean') state.voiceAutoSend = localState.voiceAutoSend;
+      if (typeof localState.showReading === 'boolean') state.showReading = localState.showReading;
+      if (typeof localState.showTopicChips === 'boolean') state.showTopicChips = localState.showTopicChips;
       if (typeof localState.showMeaning === 'boolean') state.showMeaning = localState.showMeaning;
       if (localState.conversations && typeof localState.conversations === 'object') {
         state.conversations = sanitizeLocalConversations(localState.conversations);
@@ -386,6 +421,7 @@
             <div class="ai-avatar">${p.avatar}</div>
             <div class="ai-content">
               <div class="ai-jp">${escapeHtml(m.jp)}</div>
+              ${state.showReading && m.reading ? `<div class="ai-reading">${escapeHtml(m.reading)}</div>` : ''}
               ${state.showMeaning && m.ko ? `<div class="ai-ko">${escapeHtml(m.ko)}</div>` : ''}
               <div class="ai-tools">
                 <button class="quiet-btn btn-speak" data-text="${escapeHtml(m.jp)}" type="button">🔊 듣기</button>
@@ -411,18 +447,39 @@
     const scroller = $('#chatScroll');
     scroller.scrollTop = scroller.scrollHeight;
     $('#btnSend').disabled = Boolean(sendingPersonaId);
+    renderTopicChips();
   }
 
-  // ---------- Send (Atomic Rollback on Failure -> Never Leaves Orphan Duplicate Bubbles) ----------
-  async function sendMessage(text) {
-    const trimmed = String(text || '').trim();
-    if (!trimmed || sendingPersonaId) return;
-
-    if (userWantsRecording) {
-      stopMic();
+  function renderTopicChips() {
+    const el = $('#topicChips');
+    if (!el) return;
+    if (!state.showTopicChips || sendingPersonaId === state.activePersonaId) {
+      el.classList.add('hidden');
+      el.innerHTML = '';
+      return;
     }
+    const msgs = getMessages();
+    const lastAi = [...msgs].reverse().find((m) => m.role === 'ai');
+    const p = getPersona();
+    const list = (lastAi && Array.isArray(lastAi.suggestions) && lastAi.suggestions.length > 0)
+      ? lastAi.suggestions
+      : (Array.isArray(p.defaultOpening.suggestions) ? p.defaultOpening.suggestions : []);
 
-    $('#chatInput').value = '';
+    if (!list.length) {
+      el.classList.add('hidden');
+      el.innerHTML = '';
+      return;
+    }
+    el.innerHTML = list.slice(0, 3).map((s) => `
+      <button class="topic-chip" data-topic="${escapeHtml(s)}" type="button">💬 ${escapeHtml(s)}</button>
+    `).join('');
+    el.classList.remove('hidden');
+  }
+
+  // ---------- Unified Chat Turn Executor (Text & One-Shot Audio, Atomic Rollback on Failure) ----------
+  async function executeChatTurn({ displayUserText, userMessage, audioBase64 = '', audioMimeType = '', restoreInputOnFail = false }) {
+    if (sendingPersonaId) return;
+
     const targetLang = state.lang;
     const targetPersonaId = state.activePersonaId;
     const targetPersona = getPersona(targetPersonaId, targetLang);
@@ -430,36 +487,47 @@
 
     if (!config.hasApiKey) {
       const cleaned = msgs.filter((m) => m.role !== 'notice');
-      cleaned.push({ role: 'notice', userText: trimmed });
+      cleaned.push({ role: 'notice', userText: displayUserText });
       state.conversations[targetPersonaId] = cleaned;
-      $('#chatInput').value = trimmed;
+      if (restoreInputOnFail) $('#chatInput').value = userMessage;
       renderMessages();
       return;
     }
 
-    // Build clean history snapshot BEFORE pushing pending userMsg
     const historySnapshot = msgs.filter((m) => m.role === 'user' || m.role === 'ai');
-    const userMsg = { role: 'user', text: trimmed, check: null };
+    const userMsg = { role: 'user', text: displayUserText, check: null };
     msgs.push(userMsg);
 
     sendingPersonaId = targetPersonaId;
+    if (audioBase64) {
+      isTranscribing = true;
+      updateMicButtons();
+    }
     const controller = new AbortController();
     chatAbortController = controller;
+    $('#chatInput').value = '';
     renderMessages();
 
     try {
+      const payload = {
+        anonId: getAnonId(),
+        lang: targetLang,
+        level: state.level || 'intermediate',
+        apiKey: config.apiKey || '',
+        model: config.model || VALID_MODELS[0],
+        persona: targetPersona,
+        history: historySnapshot,
+        userMessage
+      };
+      if (audioBase64) {
+        payload.audioBase64 = audioBase64;
+        payload.audioMimeType = audioMimeType || 'audio/webm';
+      }
+
       const resp = await fetch('/api/ai/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          anonId: getAnonId(),
-          lang: targetLang,
-          apiKey: config.apiKey || '',
-          model: config.model || VALID_MODELS[0],
-          persona: targetPersona,
-          history: historySnapshot,
-          userMessage: trimmed
-        }),
+        body: JSON.stringify(payload),
         signal: controller.signal
       });
       if (!resp.ok) {
@@ -471,27 +539,37 @@
         throw new Error('AI 응답이 비어 있습니다. 다시 시도해 주세요.');
       }
 
+      if (audioBase64) {
+        userMsg.text = (data.userTranscript || userMessage || '(음성 메시지)').trim();
+      }
       userMsg.check = data.check || null;
-      msgs.push({ role: 'ai', jp: data.reply.jp, ko: data.reply.ko || '' });
+      msgs.push({
+        role: 'ai',
+        jp: data.reply.jp,
+        reading: data.reply.reading || '',
+        ko: data.reply.ko || '',
+        suggestions: Array.isArray(data.suggestions) ? data.suggestions : []
+      });
       await saveState();
 
       if (state.autoSpeak && state.activePersonaId === targetPersonaId) {
         speak(data.reply.jp, targetPersona, targetLang);
       }
     } catch (err) {
-      // Roll back the failed user bubble so history never accumulates duplicate orphan user messages
       const idx = msgs.indexOf(userMsg);
       if (idx !== -1) msgs.splice(idx, 1);
 
-      if (err && err.name === 'AbortError') {
-        return;
-      }
-      if (!$('#chatInput').value.trim()) {
-        $('#chatInput').value = trimmed;
+      if (err && err.name === 'AbortError') return;
+      if (restoreInputOnFail && !$('#chatInput').value.trim()) {
+        $('#chatInput').value = userMessage;
         $('#chatInput').focus();
       }
-      showToast(err.message || '일시적인 오류가 발생했어요. 다시 보내 주세요.');
+      showToast(err.message || '일시적인 오류가 발생했어요. 다시 시도해 주세요.');
     } finally {
+      if (audioBase64) {
+        isTranscribing = false;
+        updateMicButtons();
+      }
       if (chatAbortController === controller) {
         chatAbortController = null;
         sendingPersonaId = null;
@@ -500,15 +578,220 @@
     }
   }
 
-  // ---------- Mic (Continuous Start/Stop: Never Auto-Cuts Off Until User Presses 끝) ----------
+  async function sendMessage(text) {
+    const trimmed = String(text || '').trim();
+    if (!trimmed || sendingPersonaId) return;
+    if (userWantsRecording) stopMic();
+    await executeChatTurn({
+      displayUserText: trimmed,
+      userMessage: trimmed,
+      restoreInputOnFail: true
+    });
+  }
+
+  async function sendAudioMessage(blob, mimeType, existingPrefix) {
+    if (sendingPersonaId) return;
+    if (!blob || blob.size < 400) {
+      showToast('녹음된 소리가 너무 짧아요. 조금 더 크게 말해 주세요.');
+      return;
+    }
+    try {
+      const audioBase64 = await blobToBase64(blob);
+      await executeChatTurn({
+        displayUserText: '🎙️ 음성 인식 중...',
+        userMessage: existingPrefix || '',
+        audioBase64,
+        audioMimeType: mimeType || blob.type || 'audio/webm',
+        restoreInputOnFail: false
+      });
+    } catch (err) {
+      showToast(err.message || '오디오 변환에 실패했어요.');
+    }
+  }
+
+  // ---------- Mic (Primary: Gemini AI Audio STT | Fallback: Web Speech API) ----------
+  function formatRecTime(sec) {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
   function updateMicButtons() {
     const startBtn = $('#btnMicStart');
     const stopBtn = $('#btnMicStop');
     if (!startBtn || !stopBtn) return;
+
+    if (isTranscribing) {
+      startBtn.disabled = true;
+      startBtn.classList.remove('recording');
+      startBtn.textContent = '✨ 인식중...';
+      stopBtn.disabled = true;
+      return;
+    }
+
     startBtn.disabled = userWantsRecording;
     startBtn.classList.toggle('recording', userWantsRecording);
-    startBtn.textContent = userWantsRecording ? '🎙️ 녹음중' : '🎙️ 시작';
+    if (userWantsRecording) {
+      const elapsed = recordStartedAt ? Math.floor((Date.now() - recordStartedAt) / 1000) : 0;
+      startBtn.textContent = micMode === 'gemini' ? `🎙️ ${formatRecTime(elapsed)}` : '🎙️ 녹음중';
+    } else {
+      startBtn.textContent = '🎙️ 시작';
+    }
     stopBtn.disabled = !userWantsRecording;
+  }
+
+  function pickAudioMimeType() {
+    if (!window.MediaRecorder || typeof MediaRecorder.isTypeSupported !== 'function') return '';
+    const candidates = [
+      'audio/webm;codecs=opus',
+      'audio/webm',
+      'audio/mp4',
+      'audio/ogg;codecs=opus'
+    ];
+    return candidates.find((t) => MediaRecorder.isTypeSupported(t)) || '';
+  }
+
+  function cleanupMediaStream() {
+    clearInterval(recordTimerInterval);
+    recordTimerInterval = null;
+    if (mediaStream) {
+      try { mediaStream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+      mediaStream = null;
+    }
+    mediaRecorder = null;
+  }
+
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const res = String(reader.result || '');
+        const idx = res.indexOf(',');
+        resolve(idx >= 0 ? res.slice(idx + 1) : res);
+      };
+      reader.onerror = () => reject(new Error('오디오 변환에 실패했어요.'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  async function transcribeBlobWithGemini(blob, mimeType, existingPrefix) {
+    isTranscribing = true;
+    updateMicButtons();
+
+    try {
+      if (!blob || blob.size < 400) {
+        showToast('녹음된 소리가 너무 짧아요. 조금 더 크게 말해 주세요.');
+        return;
+      }
+      const audioBase64 = await blobToBase64(blob);
+      const msgs = getMessages();
+      const lastAi = [...msgs].reverse().find((m) => m.role === 'ai');
+
+      const resp = await fetch('/api/ai/transcribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          apiKey: config.apiKey || '',
+          model: config.model || VALID_MODELS[0],
+          lang: state.lang,
+          mimeType: mimeType || blob.type || 'audio/webm',
+          audioBase64,
+          lastAiMessage: lastAi ? lastAi.jp : ''
+        })
+      });
+
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        throw new Error(err.error || err.message || `음성 인식 오류 (${resp.status})`);
+      }
+
+      const data = await resp.json();
+      const transcript = String(data.transcript || '').trim();
+      if (!transcript) {
+        showToast('목소리가 잘 들리지 않았어요. 마이크에 가까이 대고 다시 말해 주세요.');
+        return;
+      }
+
+      const combined = existingPrefix ? `${existingPrefix} ${transcript}` : transcript;
+      $('#chatInput').value = combined;
+      $('#chatInput').focus();
+    } catch (err) {
+      showToast(err.message || 'AI 음성 인식에 실패했어요. 다시 시도해 주세요.');
+    } finally {
+      isTranscribing = false;
+      updateMicButtons();
+    }
+  }
+
+  async function startGeminiAudioMic() {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        }
+      });
+      mediaStream = stream;
+      audioChunks = [];
+      const mimeType = pickAudioMimeType();
+      const opts = mimeType
+        ? { mimeType, audioBitsPerSecond: 16000 }
+        : { audioBitsPerSecond: 16000 };
+
+      let rec;
+      try {
+        rec = new MediaRecorder(stream, opts);
+      } catch (_) {
+        rec = new MediaRecorder(stream);
+      }
+      mediaRecorder = rec;
+      const actualMime = rec.mimeType || mimeType || 'audio/webm';
+      const prefixSnapshot = $('#chatInput').value.trim();
+
+      rec.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) audioChunks.push(e.data);
+      };
+
+      rec.onstop = () => {
+        const chunksCopy = audioChunks.slice();
+        audioChunks = [];
+        cleanupMediaStream();
+        const blob = new Blob(chunksCopy, { type: actualMime });
+        if (state.voiceAutoSend) {
+          sendAudioMessage(blob, actualMime, prefixSnapshot);
+        } else {
+          transcribeBlobWithGemini(blob, actualMime, prefixSnapshot);
+        }
+      };
+
+      micMode = 'gemini';
+      userWantsRecording = true;
+      recordStartedAt = Date.now();
+      updateMicButtons();
+
+      rec.start(250);
+      clearInterval(recordTimerInterval);
+      recordTimerInterval = setInterval(() => {
+        if (!userWantsRecording) return;
+        updateMicButtons();
+        if (Date.now() - recordStartedAt >= 60000) {
+          stopMic();
+        }
+      }, 500);
+
+      showToast('🎙️ AI 고성능 녹음 시작! 다 말한 뒤 [⏹️ 끝]을 눌러 주세요.');
+    } catch (err) {
+      cleanupMediaStream();
+      userWantsRecording = false;
+      micMode = 'none';
+      updateMicButtons();
+      if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+        showToast('브라우저에서 마이크 권한을 허용해 주세요.');
+      } else {
+        showToast('마이크를 열 수 없어요. 기기 마이크 권한을 확인해 주세요.');
+      }
+    }
   }
 
   function launchRecognitionSession() {
@@ -542,20 +825,20 @@
     rec.onerror = (e) => {
       if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
         userWantsRecording = false;
+        micMode = 'none';
         updateMicButtons();
         showToast('브라우저 주소창에서 마이크 권한을 허용해 주세요.');
         return;
       }
       if (e.error === 'audio-capture') {
         userWantsRecording = false;
+        micMode = 'none';
         updateMicButtons();
         showToast('마이크 장치를 찾을 수 없어요.');
       }
-      // For 'no-speech' or 'network' hiccups, onend will auto-restart seamlessly while userWantsRecording is true
     };
 
     rec.onend = () => {
-      // Commit whatever finalized text this session captured before Chrome auto-stopped
       if (sessionFinal) {
         micConfirmedText = (micConfirmedText + sessionFinal + ' ').replace(/\s+/g, ' ');
         sessionFinal = '';
@@ -568,7 +851,6 @@
           if (userWantsRecording) launchRecognitionSession();
         }, 120);
       } else {
-        // Finalize any last live text cleanly into input
         const finalVal = (micLiveText || micConfirmedText).trim();
         if (finalVal) $('#chatInput').value = finalVal;
         $('#chatInput').focus();
@@ -589,20 +871,33 @@
   }
 
   function startMic() {
-    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SR) {
-      showToast('Chrome 또는 Edge 브라우저에서 마이크가 지원돼요.');
+    if (userWantsRecording || isTranscribing) return;
+    stopAudio();
+
+    const canGeminiAudio = Boolean(
+      config.hasApiKey &&
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.getUserMedia === 'function' &&
+      typeof window.MediaRecorder !== 'undefined'
+    );
+
+    if (canGeminiAudio) {
+      startGeminiAudioMic();
       return;
     }
-    if (userWantsRecording) return;
 
-    // Stop AI TTS playback so mic only captures user's voice
-    stopAudio();
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      showToast('⚙️ API 키를 연결하면 모바일/PC 모두에서 AI 고성능 음성인식을 쓸 수 있어요.');
+      return;
+    }
 
     const currentVal = $('#chatInput').value.trim();
     micConfirmedText = currentVal ? `${currentVal} ` : '';
     micLiveText = micConfirmedText;
+    micMode = 'webspeech';
     userWantsRecording = true;
+    recordStartedAt = Date.now();
     updateMicButtons();
     launchRecognitionSession();
     showToast('🎙️ 녹음 시작! 다 말한 뒤 [⏹️ 끝]을 눌러 주세요.');
@@ -610,8 +905,24 @@
 
   function stopMic() {
     clearTimeout(micRestartTimer);
+    clearInterval(recordTimerInterval);
+    recordTimerInterval = null;
+
+    if (micMode === 'gemini') {
+      userWantsRecording = false;
+      micMode = 'none';
+      if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+        try { mediaRecorder.stop(); } catch (_) { cleanupMediaStream(); }
+      } else {
+        cleanupMediaStream();
+      }
+      updateMicButtons();
+      return;
+    }
+
     if (!userWantsRecording && !recognition) return;
     userWantsRecording = false;
+    micMode = 'none';
     updateMicButtons();
     if (recognition) {
       try { recognition.stop(); } catch (_) {}
@@ -625,11 +936,23 @@
   async function openSettings() {
     $('#inputApiKey').value = config.apiKey || '';
     $('#selectModel').value = VALID_MODELS.includes(config.model) ? config.model : VALID_MODELS[0];
+    const lvlEl = $('#selectLevel');
+    if (lvlEl) lvlEl.value = ['beginner', 'intermediate', 'native'].includes(state.level) ? state.level : 'intermediate';
     const r = Number(config.speechRate || 1.15);
     $('#rangeSpeed').value = String(r);
     $('#speedVal').textContent = `${r.toFixed(2)}x`;
     $('#toggleAutoSpeak').checked = Boolean(state.autoSpeak);
+    const vas = $('#toggleVoiceAutoSend');
+    if (vas) vas.checked = state.voiceAutoSend !== false;
+    const rd = $('#toggleReading');
+    if (rd) rd.checked = state.showReading !== false;
+    const tc = $('#toggleTopicChips');
+    if (tc) tc.checked = state.showTopicChips !== false;
     $('#toggleMeaning').checked = Boolean(state.showMeaning);
+    const pinRow = $('#adminPinRow');
+    if (pinRow) pinRow.classList.add('hidden');
+    const pinInp = $('#inputAdminPin');
+    if (pinInp) pinInp.value = '';
     $('#toggleVoicevox').checked = config.voicevoxEnabled !== false;
     const vvSec = $('#voicevoxSection');
     if (vvSec) vvSec.classList.toggle('hidden', Boolean(config.isCloud));
@@ -651,7 +974,18 @@
   }
 
   async function saveSettings() {
+    const lvlEl = $('#selectLevel');
+    if (lvlEl && ['beginner', 'intermediate', 'native'].includes(lvlEl.value)) {
+      state.level = lvlEl.value;
+    }
     state.autoSpeak = $('#toggleAutoSpeak').checked;
+    const vas = $('#toggleVoiceAutoSend');
+    if (vas) state.voiceAutoSend = vas.checked;
+    const rd = $('#toggleReading');
+    if (rd) state.showReading = rd.checked;
+    const tc = $('#toggleTopicChips');
+    if (tc) state.showTopicChips = tc.checked;
+    state.autoSpeakMigratedV2 = true;
     state.showMeaning = $('#toggleMeaning').checked;
     await saveState();
 
@@ -693,6 +1027,49 @@
     $('#btnSettings').addEventListener('click', openSettings);
     $('#btnCloseSettings').addEventListener('click', closeSettings);
     $('#btnSaveSettings').addEventListener('click', saveSettings);
+
+    const btnAdminStats = $('#btnAdminStats');
+    const adminPinRow = $('#adminPinRow');
+    const inputAdminPin = $('#inputAdminPin');
+    const btnConfirmAdminPin = $('#btnConfirmAdminPin');
+    if (btnAdminStats && adminPinRow && inputAdminPin && btnConfirmAdminPin) {
+      btnAdminStats.addEventListener('click', () => {
+        adminPinRow.classList.toggle('hidden');
+        if (!adminPinRow.classList.contains('hidden')) {
+          inputAdminPin.value = '';
+          inputAdminPin.focus();
+        }
+      });
+      const verifyAndOpenStats = async () => {
+        const pin = inputAdminPin.value.trim();
+        if (pin.length !== 4) {
+          showToast('비밀번호 4자리를 입력해 주세요.');
+          return;
+        }
+        try {
+          const r = await fetch('/api/stats', { headers: { 'X-Admin-Pin': pin } });
+          if (!r.ok) {
+            const err = await r.json().catch(() => ({}));
+            showToast(err.message || '비밀번호가 올바르지 않습니다.');
+            inputAdminPin.value = '';
+            inputAdminPin.focus();
+            return;
+          }
+          try { sessionStorage.setItem('haruka_admin_pin', pin); } catch (_) {}
+          window.open('/stats', '_blank', 'noopener');
+          adminPinRow.classList.add('hidden');
+        } catch (_) {
+          showToast('통계 서버에 연결할 수 없어요.');
+        }
+      };
+      btnConfirmAdminPin.addEventListener('click', verifyAndOpenStats);
+      inputAdminPin.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          verifyAndOpenStats();
+        }
+      });
+    }
     $('#settingsModal').addEventListener('click', (e) => {
       if (e.target === $('#settingsModal')) closeSettings();
     });
@@ -773,6 +1150,13 @@
         }
         return;
       }
+      const chip = e.target.closest('.topic-chip');
+      if (chip) {
+        const topic = chip.dataset.topic;
+        if (topic) sendMessage(topic);
+        return;
+      }
+
       const spk = e.target.closest('.btn-speak');
       if (spk) { speak(spk.dataset.text); return; }
 

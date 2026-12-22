@@ -1,7 +1,8 @@
 const http = require('http');
-const https = require('https');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
+const zlib = require('zlib');
 const { URL } = require('url');
 
 const PORT = Number(process.env.PORT) || 3456;
@@ -12,14 +13,13 @@ const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 const DATA_DIR = path.join(ROOT_DIR, 'data');
 const PROGRESS_FILE = path.join(DATA_DIR, 'progress.json');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
-const DICT_CACHE_FILE = path.join(DATA_DIR, 'dict-cache.json');
 const ANALYTICS_FILE = path.join(DATA_DIR, 'analytics.jsonl');
+
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
-const SUPABASE_ANON_KEY = (process.env.SUPABASE_ANON_KEY || '').trim();
+const SUPABASE_ANON_KEY = (process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_PUBLISHABLE_KEY || '').trim();
+const ADMIN_PIN = (process.env.ADMIN_PIN || '4123').trim();
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
-
-// Empirically verified fast, low-latency live models on Google Gemini API
+// Empirically verified low-latency live models on Google Gemini API
 const FAST_MODELS = [
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
@@ -27,19 +27,33 @@ const FAST_MODELS = [
   'gemini-3.6-flash'
 ];
 
+const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/mp4',
+  'audio/ogg',
+  'audio/wav',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/aac',
+  'audio/x-m4a'
+]);
+
+const DEFAULT_VOICEVOX_URL = 'http://127.0.0.1:50021';
+
 const DEFAULT_STATE = {
   activePersonaId: 'friend_ren',
-  autoSpeak: false,
+  autoSpeak: true,
+  voiceAutoSend: true,
   showMeaning: true,
   conversations: {}
 };
 
 const DEFAULT_CONFIG = {
   apiKey: '',
-  model: 'gemini-3.5-flash-lite',
+  model: FAST_MODELS[0],
   speechRate: 1.15,
   voicevoxEnabled: true,
-  voicevoxUrl: 'http://127.0.0.1:50021'
+  voicevoxUrl: DEFAULT_VOICEVOX_URL
 };
 
 const MIME_TYPES = {
@@ -55,34 +69,260 @@ const MIME_TYPES = {
   '.wav': 'audio/wav'
 };
 
-const ttsCache = new Map();
+const COMPRESSIBLE_EXTS = new Set(['.html', '.css', '.js', '.json', '.svg']);
 
-// Circuit breaker so closed VOICEVOX doesn't add 1-2s TCP timeout to every TTS request
+const BASE_SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Permissions-Policy': 'microphone=(self), camera=(), geolocation=()',
+  'Cross-Origin-Opener-Policy': 'same-origin'
+};
+
+const HTML_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com",
+  "font-src 'self' https://cdn.jsdelivr.net https://fonts.gstatic.com data:",
+  "img-src 'self' data:",
+  "media-src 'self' blob: data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'"
+].join('; ');
+
+if (!IS_CLOUD) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+// ---------- Memory-Bounded True LRU Cache for TTS Audio ----------
+class ByteBoundedLru {
+  constructor(maxEntries = 300, maxBytes = 32 * 1024 * 1024) {
+    this.maxEntries = maxEntries;
+    this.maxBytes = maxBytes;
+    this.totalBytes = 0;
+    this.map = new Map();
+  }
+
+  get(key) {
+    if (!this.map.has(key)) return null;
+    const buf = this.map.get(key);
+    this.map.delete(key);
+    this.map.set(key, buf);
+    return buf;
+  }
+
+  set(key, buf) {
+    if (!Buffer.isBuffer(buf) || buf.length > this.maxBytes) return;
+    if (this.map.has(key)) {
+      this.totalBytes -= this.map.get(key).length;
+      this.map.delete(key);
+    }
+    while (
+      this.map.size >= this.maxEntries ||
+      (this.totalBytes + buf.length > this.maxBytes && this.map.size > 0)
+    ) {
+      const oldestKey = this.map.keys().next().value;
+      const oldestBuf = this.map.get(oldestKey);
+      this.totalBytes -= oldestBuf.length;
+      this.map.delete(oldestKey);
+    }
+    this.map.set(key, buf);
+    this.totalBytes += buf.length;
+  }
+}
+
+const ttsCache = new ByteBoundedLru(300, 32 * 1024 * 1024);
+const ttsInFlight = new Map();
+const staticAssetCache = new Map();
+const writeQueues = new Map();
+
 const voicevoxCircuit = {
   available: null,
   checkedAt: 0,
   ttlMs: 30000
 };
 
-// Serialized per-file write queue to prevent concurrent JSON corruption on Windows
-const writeQueues = new Map();
+// ---------- Rate Limiting & Admin PIN Brute-Force Lockout ----------
+const rateBuckets = new Map();
+const pinLockouts = new Map();
+const PIN_MAX_FAILS = 5;
+const PIN_LOCK_WINDOW_MS = 10 * 60 * 1000;
+const GLOBAL_PIN_MAX_FAILS = 15;
+const GLOBAL_PIN_WINDOW_MS = 5 * 60 * 1000;
+let globalPinState = { fails: 0, windowStart: 0, lockedUntil: 0 };
 
-function readJsonFile(filePath, fallback) {
+function getClientIp(req) {
+  if (IS_CLOUD) {
+    const cfIp = req.headers['cf-connecting-ip'] || req.headers['true-client-ip'];
+    if (typeof cfIp === 'string' && cfIp.trim()) {
+      return cfIp.trim().slice(0, 64);
+    }
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+      // Use rightmost proxy-appended IP so client-forged leftmost XFF headers cannot spoof IP
+      const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+      if (parts.length > 0) return parts[parts.length - 1].slice(0, 64);
+    }
+  }
+  return String(req.socket?.remoteAddress || 'unknown').slice(0, 64);
+}
+
+function checkRateLimit(ip, bucket, maxReq, windowMs) {
+  const now = Date.now();
+  const key = `${bucket}:${ip}`;
+  let entry = rateBuckets.get(key);
+  if (!entry || now >= entry.resetAt) {
+    if (rateBuckets.size > 5000) rateBuckets.clear();
+    entry = { count: 1, resetAt: now + windowMs };
+    rateBuckets.set(key, entry);
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  entry.count += 1;
+  if (entry.count > maxReq) {
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) };
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function constantTimePinMatch(candidate, secret) {
+  const a = crypto.createHash('sha256').update(String(candidate)).digest();
+  const b = crypto.createHash('sha256').update(String(secret)).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function verifyAdminPin(req, parsedUrl) {
+  const ip = getClientIp(req);
+  const now = Date.now();
+
+  if (now < globalPinState.lockedUntil) {
+    const waitSec = Math.ceil((globalPinState.lockedUntil - now) / 1000);
+    return { ok: false, status: 429, message: `보안 잠금 상태입니다. ${waitSec}초 후 다시 시도해 주세요.` };
+  }
+
+  const lock = pinLockouts.get(ip);
+  if (lock && now < lock.lockedUntil) {
+    const waitSec = Math.ceil((lock.lockedUntil - now) / 1000);
+    return { ok: false, status: 429, message: `비밀번호 입력 횟수를 초과했습니다. ${waitSec}초 후 다시 시도해 주세요.` };
+  }
+
+  const candidate = String(req.headers['x-admin-pin'] || parsedUrl.searchParams.get('pin') || '').trim();
+  if (!candidate) {
+    return { ok: false, status: 401, message: '관리자 비밀번호 4자리가 필요합니다.' };
+  }
+
+  if (constantTimePinMatch(candidate, ADMIN_PIN)) {
+    pinLockouts.delete(ip);
+    globalPinState = { fails: 0, windowStart: 0, lockedUntil: 0 };
+    return { ok: true, status: 200, message: '' };
+  }
+
+  // Track global distributed brute-force attempts (defeats multi-IP botnet rotation)
+  if (now - globalPinState.windowStart >= GLOBAL_PIN_WINDOW_MS) {
+    globalPinState = { fails: 1, windowStart: now, lockedUntil: 0 };
+  } else {
+    globalPinState.fails += 1;
+    if (globalPinState.fails >= GLOBAL_PIN_MAX_FAILS) {
+      globalPinState.lockedUntil = now + GLOBAL_PIN_WINDOW_MS;
+    }
+  }
+
+  const fails = (lock && now - lock.firstFailAt < PIN_LOCK_WINDOW_MS ? lock.fails : 0) + 1;
+  const nextLock = {
+    fails,
+    firstFailAt: lock && now - lock.firstFailAt < PIN_LOCK_WINDOW_MS ? lock.firstFailAt : now,
+    lockedUntil: fails >= PIN_MAX_FAILS ? now + PIN_LOCK_WINDOW_MS : 0
+  };
+  if (pinLockouts.size > 2000) pinLockouts.clear();
+  pinLockouts.set(ip, nextLock);
+
+  if (nextLock.lockedUntil > now || globalPinState.lockedUntil > now) {
+    return { ok: false, status: 429, message: '비밀번호 5회 오류로 잠금되었습니다.' };
+  }
+  return { ok: false, status: 401, message: '관리자 비밀번호가 올바르지 않습니다.' };
+}
+
+// Periodic cleanup of expired rate-limit & lockout buckets
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of rateBuckets) {
+    if (now >= v.resetAt) rateBuckets.delete(k);
+  }
+  for (const [k, v] of pinLockouts) {
+    if (now >= v.firstFailAt + PIN_LOCK_WINDOW_MS && now >= v.lockedUntil) pinLockouts.delete(k);
+  }
+}, 120000).unref();
+
+// ---------- Input Sanitizers & SSRF Guards ----------
+function stripControlChars(str, maxLen = 1000) {
+  return String(str || '')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+    .trim()
+    .slice(0, maxLen);
+}
+
+// Strictly allow ONLY local loopback HTTP URLs for VOICEVOX to prevent SSRF
+function sanitizeVoicevoxUrl(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || DEFAULT_VOICEVOX_URL).trim());
+    if (u.protocol !== 'http:') return DEFAULT_VOICEVOX_URL;
+    if (u.hostname !== '127.0.0.1' && u.hostname !== 'localhost') return DEFAULT_VOICEVOX_URL;
+    if (u.username || u.password) return DEFAULT_VOICEVOX_URL;
+    const port = Number(u.port) || 50021;
+    if (port < 1 || port > 65535) return DEFAULT_VOICEVOX_URL;
+    return `http://${u.hostname}:${port}`;
+  } catch (_) {
+    return DEFAULT_VOICEVOX_URL;
+  }
+}
+
+function sanitizeApiKey(rawKey) {
+  const k = String(rawKey || '').trim();
+  if (!k) return '';
+  if (k.length > 200 || /[\s\x00-\x1F\x7F]/.test(k)) return '';
+  return k;
+}
+
+function resolveValidModel(modelName) {
+  return FAST_MODELS.includes(modelName) ? modelName : FAST_MODELS[0];
+}
+
+function verifySameOriginPost(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true; // Non-browser CLI or same-origin without Origin header
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+    return Boolean(reqHost && originHost === reqHost);
+  } catch (_) {
+    return false;
+  }
+}
+
+// ---------- File Persistence & In-Memory Hot Config Cache ----------
+function cloneDefault(obj) {
+  return JSON.parse(JSON.stringify(obj));
+}
+
+function readJsonFileSync(filePath, fallback) {
   try {
     if (!fs.existsSync(filePath)) {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
       fs.writeFileSync(filePath, JSON.stringify(fallback, null, 2), 'utf8');
-      return JSON.parse(JSON.stringify(fallback));
+      return cloneDefault(fallback);
     }
     const raw = fs.readFileSync(filePath, 'utf8');
-    if (!raw.trim()) return JSON.parse(JSON.stringify(fallback));
+    if (!raw.trim()) return cloneDefault(fallback);
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return JSON.parse(JSON.stringify(fallback));
+      return cloneDefault(fallback);
     }
-    return { ...JSON.parse(JSON.stringify(fallback)), ...parsed };
+    return { ...cloneDefault(fallback), ...parsed };
   } catch (err) {
-    console.error(`[readJsonFile] ${filePath}:`, err.message);
-    return JSON.parse(JSON.stringify(fallback));
+    console.error(`[readJsonFileSync] ${path.basename(filePath)}:`, err.message);
+    return cloneDefault(fallback);
   }
 }
 
@@ -96,7 +336,6 @@ function writeJsonFileAsync(filePath, data) {
       await fs.promises.writeFile(tmpPath, serialized, 'utf8');
       await fs.promises.rename(tmpPath, filePath);
     } catch (_) {
-      // Fallback on Windows if rename collides with antivirus/indexer lock
       await fs.promises.writeFile(filePath, serialized, 'utf8');
       fs.promises.unlink(tmpPath).catch(() => {});
     }
@@ -105,37 +344,109 @@ function writeJsonFileAsync(filePath, data) {
   return next;
 }
 
-function sendJson(res, statusCode, payload) {
+// In-memory config cache eliminates blocking readFileSync on every API/TTS call
+let cachedLocalConfig = IS_CLOUD ? cloneDefault(DEFAULT_CONFIG) : (() => {
+  const loaded = readJsonFileSync(CONFIG_FILE, DEFAULT_CONFIG);
+  loaded.apiKey = sanitizeApiKey(loaded.apiKey);
+  loaded.model = resolveValidModel(loaded.model);
+  loaded.speechRate = Math.min(1.6, Math.max(0.75, Number(loaded.speechRate) || 1.15));
+  loaded.voicevoxEnabled = loaded.voicevoxEnabled !== false;
+  loaded.voicevoxUrl = sanitizeVoicevoxUrl(loaded.voicevoxUrl);
+  return loaded;
+})();
+
+function getEffectiveConfig() {
+  const envKey = sanitizeApiKey(process.env.GEMINI_API_KEY);
+  if (IS_CLOUD) {
+    return {
+      saved: cloneDefault(DEFAULT_CONFIG),
+      effectiveKey: envKey,
+      envConfigured: Boolean(envKey)
+    };
+  }
+  const effectiveKey = cachedLocalConfig.apiKey || envKey;
+  return {
+    saved: cachedLocalConfig,
+    effectiveKey,
+    envConfigured: Boolean(envKey)
+  };
+}
+
+function resolveRequestApiKey(body) {
+  const clientKey = sanitizeApiKey(body?.apiKey);
+  if (typeof body?.apiKey === 'string' && body.apiKey.trim() && !clientKey) {
+    const err = new Error('API 키 형식이 올바르지 않습니다.');
+    err.statusCode = 400;
+    throw err;
+  }
+  const { saved, effectiveKey: serverKey } = getEffectiveConfig();
+  return {
+    apiKey: clientKey || serverKey,
+    savedConfig: saved
+  };
+}
+
+function buildCloudConfigPayload() {
+  const envConfigured = Boolean(sanitizeApiKey(process.env.GEMINI_API_KEY));
+  return {
+    apiKey: '',
+    hasApiKey: envConfigured,
+    envConfigured,
+    isCloud: true,
+    model: FAST_MODELS[0],
+    speechRate: 1.15,
+    voicevoxEnabled: false,
+    voicevoxUrl: ''
+  };
+}
+
+// ---------- HTTP Helpers ----------
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
   if (res.headersSent) return;
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
+    ...BASE_SECURITY_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store'
+    'Cache-Control': 'no-store',
+    ...extraHeaders
   });
   res.end(body);
 }
 
-function readRequestBody(req, maxBytes = 5 * 1024 * 1024) {
+function readRequestBody(req, maxBytes = 64 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let tooLarge = false;
     let settled = false;
+
     req.on('data', (chunk) => {
       if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        settled = true;
-        const err = new Error('요청 데이터가 너무 큽니다.');
-        err.statusCode = 413;
-        reject(err);
-        req.destroy();
+        tooLarge = true;
+        chunks.length = 0; // Free buffered memory immediately
+        // Hard-sever socket only if client keeps flooding >512KB past limit
+        if (total > maxBytes + 512 * 1024) {
+          settled = true;
+          const err = new Error('요청 데이터가 허용 크기를 초과했습니다.');
+          err.statusCode = 413;
+          reject(err);
+          req.destroy();
+        }
         return;
       }
       chunks.push(chunk);
     });
+
     req.on('end', () => {
       if (settled) return;
       settled = true;
+      if (tooLarge) {
+        const err = new Error('요청 데이터가 허용 크기를 초과했습니다.');
+        err.statusCode = 413;
+        return reject(err);
+      }
       try {
         const text = Buffer.concat(chunks).toString('utf8').trim();
         if (!text) return resolve({});
@@ -152,6 +463,7 @@ function readRequestBody(req, maxBytes = 5 * 1024 * 1024) {
         reject(err);
       }
     });
+
     req.on('error', (err) => {
       if (!settled) {
         settled = true;
@@ -159,18 +471,6 @@ function readRequestBody(req, maxBytes = 5 * 1024 * 1024) {
       }
     });
   });
-}
-
-function resolveValidModel(modelName) {
-  return FAST_MODELS.includes(modelName) ? modelName : FAST_MODELS[0];
-}
-
-function getEffectiveConfig() {
-  const saved = readJsonFile(CONFIG_FILE, DEFAULT_CONFIG);
-  saved.model = resolveValidModel(saved.model);
-  const envKey = (process.env.GEMINI_API_KEY || '').trim();
-  const effectiveKey = (saved.apiKey || '').trim() || envKey;
-  return { saved, effectiveKey, envConfigured: Boolean(envKey) };
 }
 
 function sleep(ms) {
@@ -184,7 +484,6 @@ async function requestBuffer(targetUrl, options = {}) {
 
   try {
     const headers = { ...(options.headers || {}) };
-    // Let fetch compute Content-Length automatically
     delete headers['Content-Length'];
     delete headers['content-length'];
 
@@ -211,11 +510,14 @@ async function requestBuffer(targetUrl, options = {}) {
   }
 }
 
-// ---------- VOICEVOX Engine Helpers ----------
-async function checkVoicevox(baseUrl, { force = false } = {}) {
-  const cleanUrl = (baseUrl || 'http://127.0.0.1:50021').replace(/\/+$/, '');
+// ---------- VOICEVOX & Parallel Cached TTS Engine ----------
+async function checkVoicevox(baseUrl) {
+  if (IS_CLOUD) {
+    return { available: false, url: '', speakers: [] };
+  }
+  const cleanUrl = sanitizeVoicevoxUrl(baseUrl);
   try {
-    const resp = await requestBuffer(`${cleanUrl}/speakers`, { method: 'GET', timeout: 1000 });
+    const resp = await requestBuffer(`${cleanUrl}/speakers`, { method: 'GET', timeout: 900 });
     if (resp.statusCode !== 200) {
       voicevoxCircuit.available = false;
       voicevoxCircuit.checkedAt = Date.now();
@@ -239,6 +541,7 @@ async function checkVoicevox(baseUrl, { force = false } = {}) {
 }
 
 async function isVoicevoxReachable(baseUrl) {
+  if (IS_CLOUD) return false;
   if (
     voicevoxCircuit.available !== null &&
     Date.now() - voicevoxCircuit.checkedAt < voicevoxCircuit.ttlMs
@@ -250,23 +553,21 @@ async function isVoicevoxReachable(baseUrl) {
 }
 
 async function synthesizeVoicevox(text, speakerId, speedScale, baseUrl) {
-  const cleanUrl = (baseUrl || 'http://127.0.0.1:50021').replace(/\/+$/, '');
-  const sp = Number.isFinite(Number(speakerId)) ? Number(speakerId) : 2;
-  const queryUrl = `${cleanUrl}/audio_query?text=${encodeURIComponent(text)}&speaker=${sp}`;
-  const qResp = await requestBuffer(queryUrl, { method: 'POST', timeout: 2500 });
+  const cleanUrl = sanitizeVoicevoxUrl(baseUrl);
+  const sp = Number.isFinite(Number(speakerId)) ? Math.max(0, Math.min(1000, Math.trunc(Number(speakerId)))) : 2;
+  const qResp = await requestBuffer(`${cleanUrl}/audio_query?text=${encodeURIComponent(text)}&speaker=${sp}`, {
+    method: 'POST',
+    timeout: 2500
+  });
   if (qResp.statusCode !== 200) throw new Error(`VOICEVOX audio_query ${qResp.statusCode}`);
 
   const queryJson = JSON.parse(qResp.buffer.toString('utf8'));
   queryJson.speedScale = Math.min(1.6, Math.max(0.7, Number(speedScale) || 1.15));
-  const synthBody = JSON.stringify(queryJson);
 
   const sResp = await requestBuffer(`${cleanUrl}/synthesis?speaker=${sp}`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Content-Length': Buffer.byteLength(synthBody)
-    },
-    body: synthBody,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(queryJson),
     timeout: 12000
   });
   if (sResp.statusCode !== 200 || !sResp.buffer || sResp.buffer.length < 200) {
@@ -275,9 +576,8 @@ async function synthesizeVoicevox(text, speakerId, speedScale, baseUrl) {
   return sResp.buffer;
 }
 
-// Split long Japanese & English text into <=160 char chunks on sentence/word boundaries
 function splitTtsChunks(text, maxLen = 160) {
-  const clean = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 600);
+  const clean = stripControlChars(text, 600).replace(/\s+/g, ' ');
   if (!clean) return [];
   if (clean.length <= maxLen) return [clean];
 
@@ -310,128 +610,123 @@ function splitTtsChunks(text, maxLen = 160) {
   return chunks.filter(Boolean);
 }
 
-async function handleTTS(req, res, parsedUrl) {
-  const rawText = (parsedUrl.searchParams.get('text') || '').trim();
-  const lang = parsedUrl.searchParams.get('lang') === 'en' ? 'en' : 'ja';
-  const speaker = parsedUrl.searchParams.get('speaker') || '2';
-  const rate = Math.min(1.6, Math.max(0.75, Number(parsedUrl.searchParams.get('rate')) || 1.15));
-  if (!rawText) return sendJson(res, 400, { error: 'text parameter is required' });
-  const text = rawText.slice(0, 600);
+function sendAudioBuffer(res, buffer, contentType, engine) {
+  if (res.headersSent) return;
+  res.writeHead(200, {
+    ...BASE_SECURITY_HEADERS,
+    'Content-Type': contentType,
+    'Content-Length': buffer.length,
+    'X-TTS-Engine': engine,
+    'Cache-Control': 'public, max-age=86400'
+  });
+  res.end(buffer);
+}
 
+async function fetchOrCoalesceTts(cacheKey, producerFn) {
+  const cached = ttsCache.get(cacheKey);
+  if (cached) return cached;
+  if (ttsInFlight.has(cacheKey)) return ttsInFlight.get(cacheKey);
+
+  const promise = producerFn()
+    .then((buf) => {
+      ttsCache.set(cacheKey, buf);
+      return buf;
+    })
+    .finally(() => {
+      ttsInFlight.delete(cacheKey);
+    });
+  ttsInFlight.set(cacheKey, promise);
+  return promise;
+}
+
+async function handleTTS(req, res, parsedUrl) {
+  const text = stripControlChars(parsedUrl.searchParams.get('text'), 600);
+  if (!text) return sendJson(res, 400, { error: 'text parameter is required' });
+
+  const lang = parsedUrl.searchParams.get('lang') === 'en' ? 'en' : 'ja';
+  const speaker = String(parsedUrl.searchParams.get('speaker') || '2').replace(/[^0-9]/g, '').slice(0, 4) || '2';
+  const rate = Math.min(1.6, Math.max(0.75, Number(parsedUrl.searchParams.get('rate')) || 1.15));
   const { saved } = getEffectiveConfig();
 
-  // 1st priority (Japanese local only): Local VOICEVOX engine
+  // 1) Local VOICEVOX (Japanese on desktop PC)
   if (lang === 'ja' && !IS_CLOUD && saved.voicevoxEnabled !== false && await isVoicevoxReachable(saved.voicevoxUrl)) {
     const vvKey = `vv:${speaker}:${rate.toFixed(2)}:${text}`;
-    if (ttsCache.has(vvKey)) {
-      const cached = ttsCache.get(vvKey);
-      res.writeHead(200, {
-        'Content-Type': 'audio/wav',
-        'Content-Length': cached.length,
-        'X-TTS-Engine': 'voicevox',
-        'Cache-Control': 'public, max-age=86400'
-      });
-      return res.end(cached);
-    }
     try {
-      const wav = await synthesizeVoicevox(text, speaker, rate, saved.voicevoxUrl);
-      if (ttsCache.size >= 300) ttsCache.delete(ttsCache.keys().next().value);
-      ttsCache.set(vvKey, wav);
-      res.writeHead(200, {
-        'Content-Type': 'audio/wav',
-        'Content-Length': wav.length,
-        'X-TTS-Engine': 'voicevox',
-        'Cache-Control': 'public, max-age=86400'
-      });
-      return res.end(wav);
+      const wav = await fetchOrCoalesceTts(vvKey, () => synthesizeVoicevox(text, speaker, rate, saved.voicevoxUrl));
+      return sendAudioBuffer(res, wav, 'audio/wav', 'voicevox');
     } catch (_) {
       voicevoxCircuit.available = false;
       voicevoxCircuit.checkedAt = Date.now();
     }
   }
 
-  // 2nd priority: Google Translate TTS (supports both Japanese & English + multi-chunk concatenation)
+  // 2) Parallel Multi-Chunk Google TTS
   const gKey = `gg:${lang}:${text}`;
-  if (ttsCache.has(gKey)) {
-    const cached = ttsCache.get(gKey);
-    res.writeHead(200, {
-      'Content-Type': 'audio/mpeg',
-      'Content-Length': cached.length,
-      'X-TTS-Engine': 'google',
-      'Cache-Control': 'public, max-age=86400'
-    });
-    return res.end(cached);
-  }
-
   try {
-    const chunks = splitTtsChunks(text, 160);
-    const buffers = [];
-    for (const chunk of chunks) {
-      const ttsUrl = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${lang}&ttsspeed=1&q=${encodeURIComponent(chunk)}`;
-      const result = await requestBuffer(ttsUrl, {
-        method: 'GET',
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-          'Referer': 'https://translate.google.com/',
-          'Accept': 'audio/mpeg,audio/*;q=0.9,*/*;q=0.8'
-        },
-        timeout: 10000
-      });
-      if (result.statusCode !== 200 || !result.buffer || result.buffer.length < 100) {
-        throw new Error(`TTS upstream ${result.statusCode}`);
-      }
-      buffers.push(result.buffer);
-    }
-    const merged = Buffer.concat(buffers);
-    if (ttsCache.size >= 300) ttsCache.delete(ttsCache.keys().next().value);
-    ttsCache.set(gKey, merged);
-    res.writeHead(200, {
-      'Content-Type': 'audio/mpeg',
-      'Content-Length': merged.length,
-      'X-TTS-Engine': 'google',
-      'Cache-Control': 'public, max-age=86400'
+    const mp3 = await fetchOrCoalesceTts(gKey, async () => {
+      const chunks = splitTtsChunks(text, 160);
+      const buffers = await Promise.all(
+        chunks.map(async (chunk) => {
+          const ttsUrl = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${lang}&ttsspeed=1&q=${encodeURIComponent(chunk)}`;
+          const result = await requestBuffer(ttsUrl, {
+            method: 'GET',
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+              'Referer': 'https://translate.google.com/',
+              'Accept': 'audio/mpeg,audio/*;q=0.9,*/*;q=0.8'
+            },
+            timeout: 9000
+          });
+          if (result.statusCode !== 200 || !result.buffer || result.buffer.length < 100) {
+            throw new Error(`TTS upstream ${result.statusCode}`);
+          }
+          return result.buffer;
+        })
+      );
+      return Buffer.concat(buffers);
     });
-    res.end(merged);
+    return sendAudioBuffer(res, mp3, 'audio/mpeg', 'google');
   } catch (err) {
-    sendJson(res, 502, { error: '일본어 음성을 불러오지 못했습니다.', detail: err.message });
+    return sendJson(res, 502, { error: '음성을 불러오지 못했습니다.' });
   }
 }
 
-// ---------- Conversation History Sanitizer & Gemini Failover Engine ----------
+// ---------- Conversation Sanitizer & Unified Gemini Failover Engine ----------
 function sanitizeConversationsMap(conversations) {
   if (!conversations || typeof conversations !== 'object' || Array.isArray(conversations)) {
     return {};
   }
   const cleaned = {};
-  for (const [key, list] of Object.entries(conversations)) {
-    if (!Array.isArray(list)) continue;
+  for (const [rawKey, list] of Object.entries(conversations)) {
+    const key = stripControlChars(rawKey, 48);
+    if (!key || !Array.isArray(list)) continue;
     const valid = [];
     for (const item of list) {
       if (!item || typeof item !== 'object') continue;
       if (item.role === 'user') {
-        const text = String(item.text || '').trim();
+        const text = stripControlChars(item.text, 1000);
         if (!text) continue;
-        // If previous turn was ALSO an orphaned user message with no AI reply, replace it instead of stacking duplicates
+        const entry = {
+          role: 'user',
+          text,
+          check: item.check && typeof item.check === 'object' ? item.check : null
+        };
         if (valid.length > 0 && valid[valid.length - 1].role === 'user') {
-          valid[valid.length - 1] = {
-            role: 'user',
-            text,
-            check: item.check && typeof item.check === 'object' ? item.check : null
-          };
+          valid[valid.length - 1] = entry;
         } else {
-          valid.push({
-            role: 'user',
-            text,
-            check: item.check && typeof item.check === 'object' ? item.check : null
-          });
+          valid.push(entry);
         }
       } else if (item.role === 'ai') {
-        const jp = String(item.jp || '').trim();
+        const jp = stripControlChars(item.jp, 1200);
         if (!jp) continue;
         valid.push({
           role: 'ai',
           jp,
-          ko: String(item.ko || '').trim()
+          reading: stripControlChars(item.reading, 1200),
+          ko: stripControlChars(item.ko, 1200),
+          suggestions: Array.isArray(item.suggestions)
+            ? item.suggestions.map((s) => stripControlChars(s, 60)).filter(Boolean).slice(0, 3)
+            : []
         });
       }
     }
@@ -442,102 +737,56 @@ function sanitizeConversationsMap(conversations) {
   return cleaned;
 }
 
-// Guarantees strict user <-> model alternation starting with user for Gemini API
-function buildGeminiContents(rawHistory, userMessage) {
+function buildGeminiContents(rawHistory, userMessage, audioPart = null) {
   const turns = [];
   const items = Array.isArray(rawHistory) ? rawHistory.slice(-10) : [];
 
   for (const m of items) {
     if (!m || typeof m !== 'object') continue;
     const role = m.role === 'user' ? 'user' : (m.role === 'ai' || m.role === 'model' ? 'model' : null);
-    const text = String(role === 'user' ? m.text : m.jp || m.text || '').trim();
+    const text = stripControlChars(role === 'user' ? m.text : (m.jp || m.text), 1000);
     if (!role || !text) continue;
 
     if (turns.length === 0 && role === 'model') {
-      // Anchor initial AI greeting after a synthetic conversation-start user turn
       turns.push({ role: 'user', parts: [{ text: '(대화 시작)' }] });
       turns.push({ role: 'model', parts: [{ text }] });
     } else if (turns.length > 0 && turns[turns.length - 1].role === role) {
-      // Collapse consecutive same-role turns (e.g. orphaned retries) to keep strict alternation
       turns[turns.length - 1] = { role, parts: [{ text }] };
     } else {
       turns.push({ role, parts: [{ text }] });
     }
   }
 
-  // Ensure the turn right before current userMessage is 'model' (or empty)
   if (turns.length > 0 && turns[turns.length - 1].role === 'user') {
     turns.pop();
   }
 
-  turns.push({ role: 'user', parts: [{ text: userMessage }] });
+  if (audioPart) {
+    const parts = [audioPart];
+    if (userMessage) parts.push({ text: userMessage });
+    turns.push({ role: 'user', parts });
+  } else {
+    turns.push({ role: 'user', parts: [{ text: userMessage }] });
+  }
   return turns;
 }
 
-function parseAndValidateChatJson(rawModelText, userMessage) {
-  let cleaned = String(rawModelText || '').trim();
-  // Strip accidental markdown fences if any model includes them
-  cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-
-  const parsed = JSON.parse(cleaned);
-  if (!parsed || typeof parsed !== 'object') {
-    throw new Error('Malformed JSON object from model');
+function validateAndCleanAudioInput(rawBase64, rawMime) {
+  const audioBase64 = String(rawBase64 || '').replace(/\s+/g, '');
+  if (!audioBase64) return null;
+  if (audioBase64.length > 5_600_000) {
+    const err = new Error('녹음 시간이 너무 깁니다. 1분 이내로 말해 주세요.');
+    err.statusCode = 413;
+    throw err;
   }
-
-  const replyJp = String(parsed?.reply?.jp || parsed?.jp || '').trim();
-  if (!replyJp) {
-    throw new Error('Missing reply.jp in model output');
+  if (!/^[A-Za-z0-9+/]+=*$/.test(audioBase64)) {
+    const err = new Error('올바르지 않은 오디오 데이터 형식입니다.');
+    err.statusCode = 400;
+    throw err;
   }
-  const replyKo = String(parsed?.reply?.ko || parsed?.ko || '').trim();
-  const replyReading = String(parsed?.reply?.reading || parsed?.reading || '').trim();
-
-  const rawStatus = String(parsed?.check?.status || 'perfect').toLowerCase();
-  let status = ['perfect', 'natural', 'fix'].includes(rawStatus) ? rawStatus : 'natural';
-  const userKo = String(parsed?.check?.userKo || '').trim();
-  let naturalJp = String(parsed?.check?.naturalJp || userMessage).trim() || userMessage;
-  const naturalReading = String(parsed?.check?.naturalReading || '').trim();
-  const naturalKo = String(parsed?.check?.naturalKo || '').trim();
-  let reasonKo = String(parsed?.check?.reasonKo || '').trim();
-  const fixPoints = Array.isArray(parsed?.check?.fixPoints)
-    ? parsed.check.fixPoints
-        .filter((f) => f && typeof f === 'object' && (f.before || f.after || f.note))
-        .slice(0, 4)
-        .map((f) => ({
-          before: String(f.before || '').trim(),
-          after: String(f.after || '').trim(),
-          note: String(f.note || '').trim()
-        }))
-    : [];
-
-  // Guardrail 1: never allow check.naturalJp to accidentally echo the AI's own reply
-  if (naturalJp === replyJp && naturalJp !== userMessage) {
-    naturalJp = userMessage;
-  }
-
-  // Guardrail 2: if user spoke Korean (Hangul), always mark status="fix" so Japanese phrasing is shown
-  const norm = (s) => String(s || '').replace(/[\s。、！？!?~〜]/g, '');
-  if (/[\uAC00-\uD7A3]/.test(userMessage)) {
-    status = 'fix';
-  } else if (status === 'perfect' && norm(naturalJp) !== norm(userMessage)) {
-    status = 'natural';
-  }
-
-  return {
-    check: {
-      status,
-      userKo,
-      naturalJp,
-      naturalReading,
-      naturalKo,
-      fixPoints,
-      reasonKo
-    },
-    reply: {
-      jp: replyJp,
-      reading: replyReading,
-      ko: replyKo
-    }
-  };
+  const baseMime = String(rawMime || 'audio/webm').split(';')[0].trim().toLowerCase();
+  const mimeType = ALLOWED_AUDIO_MIMES.has(baseMime) ? baseMime : 'audio/webm';
+  return { audioBase64, mimeType };
 }
 
 function toFriendlyKoreanError(err) {
@@ -546,7 +795,7 @@ function toFriendlyKoreanError(err) {
   if (status === 400 && /API key not valid|API_KEY_INVALID/i.test(msg)) {
     return 'Gemini API 키가 올바르지 않습니다. ⚙️ 설정에서 API 키를 다시 확인해 주세요.';
   }
-  if (status === 403 || /permission|unregistered|forbidden/i.test(msg)) {
+  if (status === 401 || status === 403 || /permission|unregistered|forbidden/i.test(msg)) {
     return 'API 키 권한이 없거나 제한되어 있습니다. ⚙️ 설정에서 키를 확인해 주세요.';
   }
   if (status === 429 || /quota|rate limit|RESOURCE_EXHAUSTED/i.test(msg)) {
@@ -561,10 +810,101 @@ function toFriendlyKoreanError(err) {
   return '일시적인 AI 응답 오류가 발생했습니다. 다시 한 번 보내 주세요.';
 }
 
+function isFatalAuthError(statusCode, message) {
+  return (
+    statusCode === 401 ||
+    statusCode === 403 ||
+    (statusCode === 400 && /API key not valid|API_KEY_INVALID/i.test(String(message || '')))
+  );
+}
+
+// Single unified failover engine for both chat and speech transcription
+async function callGeminiJsonWithFailover({
+  models,
+  systemInstruction = '',
+  contents,
+  responseSchema,
+  temperature = 0.7,
+  maxOutputTokens = 840,
+  timeoutMs = 9500,
+  apiKey
+}) {
+  let lastErr = null;
+
+  for (let i = 0; i < models.length; i++) {
+    const model = models[i];
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const generationConfig = {
+      responseMimeType: 'application/json',
+      responseSchema,
+      temperature,
+      maxOutputTokens
+    };
+    if (model === 'gemini-3.5-flash' || model === 'gemini-3.6-flash') {
+      generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    }
+
+    const bodyObj = { contents, generationConfig };
+    if (systemInstruction) {
+      bodyObj.systemInstruction = { parts: [{ text: systemInstruction }] };
+    }
+
+    try {
+      const resp = await requestBuffer(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+        body: JSON.stringify(bodyObj),
+        timeout: timeoutMs
+      });
+
+      const rawText = resp.buffer.toString('utf8');
+      if (resp.statusCode < 200 || resp.statusCode >= 300) {
+        let message = `Gemini HTTP ${resp.statusCode}`;
+        try {
+          const parsedErr = JSON.parse(rawText);
+          if (parsedErr?.error?.message) message = parsedErr.error.message;
+        } catch (_) {}
+        const err = new Error(message);
+        err.statusCode = resp.statusCode;
+        if (isFatalAuthError(resp.statusCode, message)) throw err;
+        lastErr = err;
+      } else {
+        const envelope = JSON.parse(rawText);
+        const candidateText = envelope?.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (!candidateText) throw new Error('Empty candidate from Gemini');
+        const cleaned = String(candidateText)
+          .trim()
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
+        const parsedJson = JSON.parse(cleaned);
+        if (!parsedJson || typeof parsedJson !== 'object') {
+          throw new Error('Malformed JSON object from model');
+        }
+        return { parsedJson, modelUsed: model };
+      }
+    } catch (err) {
+      lastErr = err;
+      if (isFatalAuthError(err?.statusCode, err?.message)) break;
+    }
+
+    if (i < models.length - 1) {
+      await sleep(160 + i * 160 + Math.floor(Math.random() * 120));
+    }
+  }
+
+  const finalErr = new Error(toFriendlyKoreanError(lastErr));
+  finalErr.statusCode = lastErr?.statusCode && lastErr.statusCode >= 400 && lastErr.statusCode < 600
+    ? lastErr.statusCode
+    : 503;
+  throw finalErr;
+}
+
 const CHAT_RESPONSE_SCHEMA = {
   type: 'OBJECT',
-  required: ['check', 'reply'],
+  required: ['userTranscript', 'check', 'reply', 'suggestions'],
   properties: {
+    userTranscript: { type: 'STRING' },
     check: {
       type: 'OBJECT',
       required: ['status', 'userKo', 'naturalJp', 'naturalReading', 'naturalKo', 'fixPoints', 'reasonKo'],
@@ -591,100 +931,123 @@ const CHAT_RESPONSE_SCHEMA = {
     },
     reply: {
       type: 'OBJECT',
-      required: ['jp', 'ko'],
+      required: ['jp', 'reading', 'ko'],
       properties: {
         jp: { type: 'STRING' },
+        reading: { type: 'STRING' },
         ko: { type: 'STRING' }
       }
+    },
+    suggestions: {
+      type: 'ARRAY',
+      items: { type: 'STRING' }
     }
   }
 };
 
-async function generateChatWithFailover({ systemInstruction, contents, apiKey, preferredModel }) {
-  // Build deduplicated failover chain starting with user's preferred model
-  const modelChain = [
-    resolveValidModel(preferredModel),
-    ...FAST_MODELS
-  ].filter((m, idx, arr) => arr.indexOf(m) === idx);
+const TRANSCRIBE_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  required: ['transcript'],
+  properties: {
+    transcript: { type: 'STRING' }
+  }
+};
 
-  // Fail over IMMEDIATELY to the next live model on 503/429/timeout instead of stalling twice on the same model
-  const attempts = [...modelChain, modelChain[0]];
-  let lastErr = null;
+function normalizeChatResponse(parsed, fallbackUserText, hadAudioOnly) {
+  const userTranscript = String(parsed?.userTranscript || fallbackUserText || '').trim();
+  if (hadAudioOnly && !userTranscript) {
+    const silentErr = new Error('목소리가 잘 들리지 않았어요. 마이크에 가까이 대고 다시 말해 주세요.');
+    silentErr.statusCode = 400;
+    throw silentErr;
+  }
+  const effectiveUserText = userTranscript || fallbackUserText;
 
-  for (let i = 0; i < attempts.length; i++) {
-    const model = attempts[i];
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const generationConfig = {
-      responseMimeType: 'application/json',
-      responseSchema: CHAT_RESPONSE_SCHEMA,
-      temperature: 0.75,
-      maxOutputTokens: 700
-    };
-    if (model === 'gemini-3.5-flash' || model === 'gemini-3.6-flash') {
-      generationConfig.thinkingConfig = { thinkingBudget: 0 };
-    }
-    const payload = JSON.stringify({
-      systemInstruction: { parts: [{ text: systemInstruction }] },
-      contents,
-      generationConfig
-    });
+  const replyJp = String(parsed?.reply?.jp || parsed?.jp || '').trim();
+  if (!replyJp) throw new Error('Missing reply.jp in model output');
+  const replyKo = String(parsed?.reply?.ko || parsed?.ko || '').trim();
+  const replyReading = String(parsed?.reply?.reading || parsed?.reading || '').trim();
 
-    try {
-      const resp = await requestBuffer(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json; charset=utf-8'
-        },
-        body: payload,
-        timeout: 9000
-      });
+  const rawStatus = String(parsed?.check?.status || 'perfect').toLowerCase();
+  let status = ['perfect', 'natural', 'fix'].includes(rawStatus) ? rawStatus : 'natural';
+  const userKo = String(parsed?.check?.userKo || '').trim();
+  let naturalJp = String(parsed?.check?.naturalJp || effectiveUserText).trim() || effectiveUserText;
+  const naturalReading = String(parsed?.check?.naturalReading || '').trim();
+  const naturalKo = String(parsed?.check?.naturalKo || '').trim();
+  const reasonKo = String(parsed?.check?.reasonKo || '').trim();
+  const fixPoints = Array.isArray(parsed?.check?.fixPoints)
+    ? parsed.check.fixPoints
+        .filter((f) => f && typeof f === 'object' && (f.before || f.after || f.note))
+        .slice(0, 4)
+        .map((f) => ({
+          before: String(f.before || '').trim(),
+          after: String(f.after || '').trim(),
+          note: String(f.note || '').trim()
+        }))
+    : [];
 
-      const rawText = resp.buffer.toString('utf8');
-      if (resp.statusCode < 200 || resp.statusCode >= 300) {
-        let message = `Gemini HTTP ${resp.statusCode}`;
-        try {
-          const parsedErr = JSON.parse(rawText);
-          if (parsedErr?.error?.message) message = parsedErr.error.message;
-        } catch (_) {}
-        const err = new Error(message);
-        err.statusCode = resp.statusCode;
-
-        // Fatal auth/permission error -> fail immediately in <300ms without retrying 5 times
-        if (resp.statusCode === 401 || resp.statusCode === 403 || (resp.statusCode === 400 && /API key not valid|API_KEY_INVALID/i.test(message))) {
-          throw err;
-        }
-        lastErr = err;
-      } else {
-        const parsed = JSON.parse(rawText);
-        const text = parsed?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (!text) {
-          throw new Error('Empty candidate from Gemini');
-        }
-        const userMessage = contents[contents.length - 1]?.parts?.[0]?.text || '';
-        const normalized = parseAndValidateChatJson(text, userMessage);
-        return { ...normalized, modelUsed: model };
-      }
-    } catch (err) {
-      lastErr = err;
-      if (err.statusCode === 401 || err.statusCode === 403 || (err.statusCode === 400 && /API key not valid|API_KEY_INVALID/i.test(err.message))) {
-        break;
-      }
-    }
-
-    // Short jittered backoff before trying next model
-    if (i < attempts.length - 1) {
-      await sleep(250 + i * 200 + Math.floor(Math.random() * 150));
-    }
+  if (naturalJp === replyJp && naturalJp !== effectiveUserText) {
+    naturalJp = effectiveUserText;
   }
 
-  const finalErr = new Error(toFriendlyKoreanError(lastErr));
-  finalErr.statusCode = lastErr?.statusCode && lastErr.statusCode >= 400 && lastErr.statusCode < 600
-    ? lastErr.statusCode
-    : 503;
-  throw finalErr;
+  const norm = (s) => String(s || '').replace(/[\s。、！？!?~〜]/g, '');
+  if (/[\uAC00-\uD7A3]/.test(effectiveUserText)) {
+    status = 'fix';
+  } else if (status === 'perfect' && norm(naturalJp) !== norm(effectiveUserText)) {
+    status = 'natural';
+  }
+
+  const suggestions = Array.isArray(parsed?.suggestions)
+    ? parsed.suggestions.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 3)
+    : [];
+
+  return {
+    userTranscript: effectiveUserText,
+    check: {
+      status,
+      userKo,
+      naturalJp,
+      naturalReading,
+      naturalKo,
+      fixPoints,
+      reasonKo
+    },
+    reply: {
+      jp: replyJp,
+      reading: replyReading,
+      ko: replyKo
+    },
+    suggestions
+  };
 }
 
-// ---------- Anonymous Learning Telemetry (Zero PII: never logs message text or API keys) ----------
+// ---------- Anonymous Learning Telemetry (Zero PII) ----------
+let lastSupabaseError = '';
+let supabaseReadCache = { rows: null, fetchedAt: 0 };
+
+function buildSupabaseHeaders(extra = {}) {
+  const headers = { apikey: SUPABASE_ANON_KEY, ...extra };
+  if (SUPABASE_ANON_KEY && !SUPABASE_ANON_KEY.startsWith('sb_publishable_')) {
+    headers.Authorization = `Bearer ${SUPABASE_ANON_KEY}`;
+  }
+  return headers;
+}
+
+function loadLocalEventsToMemory() {
+  try {
+    if (!fs.existsSync(ANALYTICS_FILE)) return [];
+    const lines = fs.readFileSync(ANALYTICS_FILE, 'utf8').split('\n').filter(Boolean);
+    const out = [];
+    for (const line of lines) {
+      try { out.push(JSON.parse(line)); } catch (_) {}
+    }
+    return out.slice(-5000);
+  } catch (_) {
+    return [];
+  }
+}
+
+let memoryEvents = loadLocalEventsToMemory();
+
 function recordAnonymousEvent(evt) {
   const safeEvt = {
     ts: new Date().toISOString(),
@@ -693,29 +1056,31 @@ function recordAnonymousEvent(evt) {
     personaId: String(evt.personaId || 'unknown').replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 40) || 'unknown',
     modelUsed: String(evt.modelUsed || 'unknown').replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 40) || 'unknown',
     checkStatus: ['perfect', 'natural', 'fix'].includes(evt.checkStatus) ? evt.checkStatus : 'natural',
-    fixCount: Number.isFinite(Number(evt.fixCount)) ? Number(evt.fixCount) : 0,
-    latencyMs: Number.isFinite(Number(evt.latencyMs)) ? Math.round(Number(evt.latencyMs)) : 0,
+    fixCount: Number.isFinite(Number(evt.fixCount)) ? Math.max(0, Math.trunc(Number(evt.fixCount))) : 0,
+    latencyMs: Number.isFinite(Number(evt.latencyMs)) ? Math.max(0, Math.round(Number(evt.latencyMs))) : 0,
     hadHangul: Boolean(evt.hadHangul)
   };
 
-  // 1) Local JSONL append (instant, works out of the box)
-  const prev = writeQueues.get(ANALYTICS_FILE) || Promise.resolve();
-  const next = prev.catch(() => {}).then(async () => {
-    await fs.promises.mkdir(DATA_DIR, { recursive: true });
-    await fs.promises.appendFile(ANALYTICS_FILE, JSON.stringify(safeEvt) + '\n', 'utf8');
-  });
-  writeQueues.set(ANALYTICS_FILE, next);
+  memoryEvents.push(safeEvt);
+  if (memoryEvents.length > 5000) memoryEvents.shift();
+  supabaseReadCache.fetchedAt = 0; // Invalidate read micro-cache immediately
 
-  // 2) Optional Supabase REST insert for permanent cloud persistence on Render
+  if (!IS_CLOUD) {
+    const prev = writeQueues.get(ANALYTICS_FILE) || Promise.resolve();
+    const next = prev.catch(() => {}).then(async () => {
+      await fs.promises.mkdir(DATA_DIR, { recursive: true });
+      await fs.promises.appendFile(ANALYTICS_FILE, JSON.stringify(safeEvt) + '\n', 'utf8');
+    });
+    writeQueues.set(ANALYTICS_FILE, next);
+  }
+
   if (SUPABASE_URL && SUPABASE_ANON_KEY) {
     fetch(`${SUPABASE_URL}/rest/v1/learning_events`, {
       method: 'POST',
-      headers: {
+      headers: buildSupabaseHeaders({
         'Content-Type': 'application/json',
-        'apikey': SUPABASE_ANON_KEY,
-        'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
         'Prefer': 'return=minimal'
-      },
+      }),
       body: JSON.stringify({
         ts: safeEvt.ts,
         anon_id: safeEvt.anonId,
@@ -727,54 +1092,62 @@ function recordAnonymousEvent(evt) {
         latency_ms: safeEvt.latencyMs,
         had_hangul: safeEvt.hadHangul
       })
-    }).catch(() => {});
+    }).then(async (r) => {
+      if (!r.ok) {
+        const errTxt = await r.text().catch(() => '');
+        lastSupabaseError = `HTTP ${r.status}: ${errTxt.slice(0, 140)}`;
+        console.error('[Supabase Insert Error]:', lastSupabaseError);
+      } else {
+        lastSupabaseError = '';
+        supabaseReadCache.fetchedAt = 0;
+      }
+    }).catch((err) => {
+      lastSupabaseError = err.message || 'Network error';
+      console.error('[Supabase Network Error]:', lastSupabaseError);
+    });
   }
 }
 
 async function readAnalyticsEvents() {
-  // Prefer Supabase if configured on cloud
   if (SUPABASE_URL && SUPABASE_ANON_KEY) {
+    if (supabaseReadCache.rows && Date.now() - supabaseReadCache.fetchedAt < 2000) {
+      return supabaseReadCache.rows;
+    }
     try {
       const resp = await requestBuffer(
         `${SUPABASE_URL}/rest/v1/learning_events?select=*&order=ts.desc&limit=5000`,
         {
           method: 'GET',
-          headers: {
-            'apikey': SUPABASE_ANON_KEY,
-            'Authorization': `Bearer ${SUPABASE_ANON_KEY}`
-          },
+          headers: buildSupabaseHeaders(),
           timeout: 6000
         }
       );
       if (resp.statusCode === 200) {
+        lastSupabaseError = '';
         const rows = JSON.parse(resp.buffer.toString('utf8'));
-        return rows.map((r) => ({
-          ts: r.ts,
-          anonId: r.anon_id,
-          lang: r.lang,
-          personaId: r.persona_id,
-          modelUsed: r.model_used,
-          checkStatus: r.check_status,
-          fixCount: r.fix_count,
-          latencyMs: r.latency_ms,
-          hadHangul: r.had_hangul
-        }));
+        if (rows.length > 0 || memoryEvents.length === 0) {
+          const mapped = rows.map((r) => ({
+            ts: r.ts,
+            anonId: r.anon_id,
+            lang: r.lang,
+            personaId: r.persona_id,
+            modelUsed: r.model_used,
+            checkStatus: r.check_status,
+            fixCount: r.fix_count,
+            latencyMs: r.latency_ms,
+            hadHangul: r.had_hangul
+          }));
+          supabaseReadCache = { rows: mapped, fetchedAt: Date.now() };
+          return mapped;
+        }
+      } else {
+        lastSupabaseError = `SELECT HTTP ${resp.statusCode}: ${resp.buffer.toString('utf8').slice(0, 140)}`;
       }
-    } catch (_) {}
-  }
-
-  // Fallback to local JSONL file
-  try {
-    if (!fs.existsSync(ANALYTICS_FILE)) return [];
-    const lines = fs.readFileSync(ANALYTICS_FILE, 'utf8').split('\n').filter(Boolean);
-    const out = [];
-    for (const line of lines) {
-      try { out.push(JSON.parse(line)); } catch (_) {}
+    } catch (err) {
+      lastSupabaseError = err.message || 'Supabase read failed';
     }
-    return out;
-  } catch (_) {
-    return [];
   }
+  return memoryEvents;
 }
 
 function aggregateAnalytics(events) {
@@ -802,6 +1175,8 @@ function aggregateAnalytics(events) {
   const totalTurns = events.length;
   return {
     storage: (SUPABASE_URL && SUPABASE_ANON_KEY) ? 'supabase' : 'local_jsonl',
+    supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_ANON_KEY),
+    lastSupabaseError,
     totalTurns,
     uniqueUsers: uniqueUsers.size,
     avgLatencyMs: totalTurns ? Math.round(totalLatency / totalTurns) : 0,
@@ -811,7 +1186,8 @@ function aggregateAnalytics(events) {
     byPersona,
     byStatus,
     byModel,
-    byDate
+    byDate,
+    recent: events.slice(0, 10)
   };
 }
 
@@ -822,24 +1198,124 @@ function csvCell(val) {
   return s;
 }
 
+// ---------- System Prompt Builder ----------
+function buildSystemInstruction({ lang, level, persona, hasAudio }) {
+  const pName = stripControlChars(persona?.name || (lang === 'en' ? 'Alex' : '렌 (レン)'), 60);
+  const pRole = stripControlChars(persona?.role || (lang === 'en' ? '뉴욕 동네 친구' : '도쿄 동네 친구 · 반말'), 100);
+  const pStyle = stripControlChars(persona?.speechStyle || (lang === 'en' ? 'Natural casual English' : '자연스러운 반말(タメ口)'), 300);
+  const pPrompt = stripControlChars(persona?.prompt || (lang === 'en' ? 'A friendly native English speaker' : '친근한 일본인 친구'), 400);
+
+  if (lang === 'en') {
+    const levelRule = level === 'beginner'
+      ? 'Difficulty Level: BEGINNER (A1-A2). Use very simple, short everyday English sentences (1-2 short sentences) and easy vocabulary.'
+      : level === 'native'
+        ? 'Difficulty Level: NATIVE (C1-C2). Speak freely like a real native with rich idioms, natural nuance, and conversational flow.'
+        : 'Difficulty Level: INTERMEDIATE (B1-B2). Use clear, natural everyday conversational English (1-3 sentences).';
+
+    const audioRule = hasAudio
+      ? '0. Audio Input: Listen carefully to the user audio, transcribe what they actually said into userTranscript (English, or Korean if they spoke Korean; empty string "" if silent/noise only), and respond directly to it.'
+      : '0. Put the user message verbatim in userTranscript.';
+
+    return {
+      pName,
+      systemInstruction: `You are a real native English speaker chatting naturally with a Korean learner. Do NOT sound like a robot or textbook—talk like a real human.
+
+[Persona]
+- Name: ${pName} (${pRole})
+- Style: ${pStyle}
+- Personality: ${pPrompt}
+- ${levelRule}
+
+[Rules]
+${audioRule}
+1. React genuinely to the user's exact topic and stay on that topic naturally. Never abruptly jump to an unrelated subject.
+2. Reply in natural, conversational English matching the difficulty level & persona tone:
+   - reply.jp: Your English reply.
+   - reply.reading: Natural Korean pronunciation guide for reply.jp.
+   - reply.ko: Natural Korean translation of reply.jp.
+3. suggestions: Provide 2-3 very short (3-7 words) natural English follow-up replies or topic ideas the user could say next.
+4. STT Tolerance: If the user's English contains slight speech-to-text misrecognitions or learner accent, infer their real intent from context and keep the conversation flowing.
+5. Detailed Feedback (check) in Korean:
+   - userKo: Translate what the user actually said into Korean as-is.
+   - naturalJp: Write the most natural native English version of what the user meant (fitting ${pRole} tone; NEVER put your own reply here).
+   - naturalReading: Easy-to-follow Korean pronunciation guide for naturalJp.
+   - naturalKo: Natural Korean meaning of naturalJp.
+   - fixPoints: 1–2 key specific edits (before -> after + short Korean note). Empty array [] if already perfect.
+   - reasonKo: 1–2 crisp Korean sentences explaining why native speakers phrase it that way.`
+    };
+  }
+
+  const levelRule = level === 'beginner'
+    ? '난이도: 입문(JLPT N5~N4). 아주 쉽고 짧은 일상 일본어(1~2문장)와 기초 단어만 사용하세요.'
+    : level === 'native'
+      ? '난이도: 원어민(JLPT N1~네이티브). 실제 일본인처럼 풍부한 관용구, 줄임말, 자연스러운 구어체를 자유롭게 사용하세요.'
+      : '난이도: 일상(JLPT N3~N2). 자연스럽고 부담 없는 일상 일본어(1~3문장)로 대화하세요.';
+
+  const audioRule = hasAudio
+    ? '0. 음성 입력: 첨부된 사용자의 목소리를 직접 듣고 실제로 말한 내용을 자연스러운 일본어(한국어로 말했다면 한국어, 무음·소음뿐이면 빈 문자열 "")로 정확히 받아써서 userTranscript에 넣고 바로 대화하세요.'
+    : '0. userTranscript에는 사용자가 입력한 문장을 그대로 넣으세요.';
+
+  return {
+    pName,
+    systemInstruction: `당신은 지금부터 아래 설정의 실제 일본인입니다. AI나 챗봇이 아니라 진짜 사람처럼 자연스럽게 일본어로 대화하세요.
+
+[대화 상대 페르소나]
+- 이름: ${pName} (${pRole})
+- 말투: ${pStyle}
+- 성격: ${pPrompt}
+- ${levelRule}
+
+[진짜 사람처럼 대화하는 절대 규칙]
+${audioRule}
+1. 사용자가 방금 한 말의 구체적인 내용에 진심으로 반응하고, 반드시 그 화제를 그대로 이어가세요. 절대 뜬금없이 다른 주제로 넘어가지 마세요.
+2. 실제 일본인이 라인(LINE)이나 일상에서 말하듯 난이도와 말투에 맞게 답하세요:
+   - reply.jp: 자연스러운 일본어 답변.
+   - reply.reading: reply.jp의 모든 한자를 쉬운 히라가나로 풀어 쓴 읽기 (가타카나·기호는 유지).
+   - reply.ko: reply.jp의 자연스러운 한국어 번역.
+3. suggestions: 사용자가 바로 이어 말하기 좋은 아주 짧은 일본어 대답/화제 2~3개 (각 15자 이내).
+4. 중요 — 음성 인식(STT) 오인식 보정: 사용자는 한국인이며 발음이 어눌하거나 오인식이 있어도 직전 대화 맥락을 보고 사용자의 원래 의도를 찰떡같이 알아들어 자연스럽게 대화를 이어가세요.
+5. 중요 — 상세 피드백(check) 작성 규칙:
+   - userKo: 사용자가 방금 말한 일본어를 있는 그대로 자연스러운 한국어로 번역해 주세요 (한국어로 말했으면 그대로 뜻 정리).
+   - naturalJp: 사용자가 말하려던 의도를 지금 대화 상대(${pRole}) 관계에 딱 맞는 원어민 일본어 예문으로 다듬어 주세요 (절대 당신의 대답을 적지 마세요).
+   - naturalReading: naturalJp를 초보자도 바로 따라 읽을 수 있게 한글 발음으로 적어 주세요.
+   - naturalKo: naturalJp의 자연스러운 한국어 뜻을 적어 주세요.
+   - fixPoints: 틀렸거나 어색한 부분만 핵심 1~2개 추출 (완벽하면 빈 배열 []).
+   - reasonKo: 왜 그렇게 말해야 하는지 핵심 이유를 1~2문장으로 간결하고 명확하게 설명.`
+  };
+}
+
+// ---------- API Router ----------
 async function handleApi(req, res, parsedUrl) {
   const pathname = parsedUrl.pathname;
+  const ip = getClientIp(req);
+
+  if (req.method === 'POST' && !verifySameOriginPost(req)) {
+    return sendJson(res, 403, { error: '교차 출처(Cross-Origin) 요청이 차단되었습니다.' });
+  }
 
   if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/api/health') {
     if (req.method === 'HEAD') {
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.writeHead(200, { ...BASE_SECURITY_HEADERS, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
       return res.end();
     }
     return sendJson(res, 200, { ok: true, models: FAST_MODELS });
   }
 
-  if (req.method === 'GET' && pathname === '/api/stats') {
-    const events = await readAnalyticsEvents();
-    return sendJson(res, 200, aggregateAnalytics(events));
-  }
+  if (req.method === 'GET' && (pathname === '/api/stats' || pathname === '/api/stats.csv')) {
+    const rl = checkRateLimit(ip, 'stats', 30, 60000);
+    if (!rl.allowed) {
+      return sendJson(res, 429, { error: '요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.' }, { 'Retry-After': String(rl.retryAfterSec) });
+    }
+    const pinCheck = verifyAdminPin(req, parsedUrl);
+    if (!pinCheck.ok) {
+      return sendJson(res, pinCheck.status, { error: 'PIN_REQUIRED', message: pinCheck.message });
+    }
 
-  if (req.method === 'GET' && pathname === '/api/stats.csv') {
     const events = await readAnalyticsEvents();
+    if (pathname === '/api/stats') {
+      return sendJson(res, 200, aggregateAnalytics(events));
+    }
+
     const header = 'ts,anon_id,lang,persona_id,model_used,check_status,fix_count,latency_ms,had_hangul';
     const rows = events.map((e) =>
       [e.ts, e.anonId, e.lang, e.personaId, e.modelUsed, e.checkStatus, e.fixCount, e.latencyMs, e.hadHangul]
@@ -848,6 +1324,7 @@ async function handleApi(req, res, parsedUrl) {
     );
     const csv = '\uFEFF' + [header, ...rows].join('\n');
     res.writeHead(200, {
+      ...BASE_SECURITY_HEADERS,
       'Content-Type': 'text/csv; charset=utf-8',
       'Content-Disposition': 'attachment; filename="haruka-learning-analytics.csv"',
       'Cache-Control': 'no-store'
@@ -855,31 +1332,42 @@ async function handleApi(req, res, parsedUrl) {
     return res.end(csv);
   }
 
-  if (req.method === 'GET' && pathname === '/api/tts') return handleTTS(req, res, parsedUrl);
+  if (req.method === 'GET' && pathname === '/api/tts') {
+    const rl = checkRateLimit(ip, 'tts', 80, 60000);
+    if (!rl.allowed) {
+      return sendJson(res, 429, { error: '음성 요청이 너무 많습니다.' }, { 'Retry-After': String(rl.retryAfterSec) });
+    }
+    return handleTTS(req, res, parsedUrl);
+  }
 
   if (req.method === 'GET' && pathname === '/api/voicevox/status') {
+    if (IS_CLOUD) return sendJson(res, 200, { available: false, url: '', speakers: [], enabled: false });
     const { saved } = getEffectiveConfig();
-    const status = await checkVoicevox(saved.voicevoxUrl, { force: true });
+    const status = await checkVoicevox(saved.voicevoxUrl);
     return sendJson(res, 200, { ...status, enabled: saved.voicevoxEnabled !== false });
   }
 
   if (req.method === 'GET' && pathname === '/api/state') {
     if (IS_CLOUD) return sendJson(res, 200, DEFAULT_STATE);
-    const state = readJsonFile(PROGRESS_FILE, DEFAULT_STATE);
+    const state = readJsonFileSync(PROGRESS_FILE, DEFAULT_STATE);
     state.conversations = sanitizeConversationsMap(state.conversations);
     return sendJson(res, 200, state);
   }
 
   if (req.method === 'POST' && pathname === '/api/state') {
     if (IS_CLOUD) return sendJson(res, 200, DEFAULT_STATE);
-    const body = await readRequestBody(req);
-    const current = readJsonFile(PROGRESS_FILE, DEFAULT_STATE);
+    const rl = checkRateLimit(ip, 'local_rw', 120, 60000);
+    if (!rl.allowed) return sendJson(res, 429, { error: '요청이 너무 많습니다.' });
+
+    const body = await readRequestBody(req, 512 * 1024);
+    const current = readJsonFileSync(PROGRESS_FILE, DEFAULT_STATE);
     const next = {
       ...current,
       activePersonaId: typeof body.activePersonaId === 'string' && body.activePersonaId.trim()
-        ? body.activePersonaId.trim()
+        ? stripControlChars(body.activePersonaId, 48)
         : current.activePersonaId,
       autoSpeak: typeof body.autoSpeak === 'boolean' ? body.autoSpeak : Boolean(current.autoSpeak),
+      voiceAutoSend: typeof body.voiceAutoSend === 'boolean' ? body.voiceAutoSend : (current.voiceAutoSend !== false),
       showMeaning: typeof body.showMeaning === 'boolean' ? body.showMeaning : (current.showMeaning !== false),
       conversations: body.conversations !== undefined
         ? sanitizeConversationsMap(body.conversations)
@@ -890,18 +1378,7 @@ async function handleApi(req, res, parsedUrl) {
   }
 
   if (req.method === 'GET' && pathname === '/api/config') {
-    if (IS_CLOUD) {
-      return sendJson(res, 200, {
-        apiKey: '',
-        hasApiKey: Boolean((process.env.GEMINI_API_KEY || '').trim()),
-        envConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
-        isCloud: true,
-        model: FAST_MODELS[0],
-        speechRate: 1.15,
-        voicevoxEnabled: false,
-        voicevoxUrl: ''
-      });
-    }
+    if (IS_CLOUD) return sendJson(res, 200, buildCloudConfigPayload());
     const { saved, effectiveKey, envConfigured } = getEffectiveConfig();
     return sendJson(res, 200, {
       apiKey: saved.apiKey || '',
@@ -909,42 +1386,37 @@ async function handleApi(req, res, parsedUrl) {
       envConfigured,
       isCloud: false,
       model: resolveValidModel(saved.model),
-      speechRate: typeof saved.speechRate === 'number' ? saved.speechRate : 1.15,
+      speechRate: saved.speechRate,
       voicevoxEnabled: saved.voicevoxEnabled !== false,
-      voicevoxUrl: saved.voicevoxUrl || 'http://127.0.0.1:50021'
+      voicevoxUrl: saved.voicevoxUrl
     });
   }
 
   if (req.method === 'POST' && pathname === '/api/config') {
-    if (IS_CLOUD) {
-      return sendJson(res, 200, {
-        apiKey: '',
-        hasApiKey: Boolean((process.env.GEMINI_API_KEY || '').trim()),
-        envConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
-        isCloud: true,
-        model: FAST_MODELS[0],
-        speechRate: 1.15,
-        voicevoxEnabled: false,
-        voicevoxUrl: ''
-      });
+    if (IS_CLOUD) return sendJson(res, 200, buildCloudConfigPayload());
+    const rl = checkRateLimit(ip, 'local_rw', 60, 60000);
+    if (!rl.allowed) return sendJson(res, 429, { error: '요청이 너무 많습니다.' });
+
+    const body = await readRequestBody(req, 16 * 1024);
+    const nextKey = typeof body.apiKey === 'string' ? sanitizeApiKey(body.apiKey) : cachedLocalConfig.apiKey;
+    if (typeof body.apiKey === 'string' && body.apiKey.trim() && !nextKey) {
+      return sendJson(res, 400, { error: 'API 키 형식이 올바르지 않습니다.' });
     }
-    const body = await readRequestBody(req);
-    const current = readJsonFile(CONFIG_FILE, DEFAULT_CONFIG);
     const next = {
-      apiKey: typeof body.apiKey === 'string' ? body.apiKey.trim() : current.apiKey,
-      model: resolveValidModel(body.model || current.model),
+      apiKey: nextKey,
+      model: resolveValidModel(body.model || cachedLocalConfig.model),
       speechRate: typeof body.speechRate === 'number' && Number.isFinite(body.speechRate)
         ? Math.min(1.6, Math.max(0.75, Number(body.speechRate)))
-        : (typeof current.speechRate === 'number' ? current.speechRate : 1.15),
-      voicevoxEnabled: typeof body.voicevoxEnabled === 'boolean' ? body.voicevoxEnabled : (current.voicevoxEnabled !== false),
+        : cachedLocalConfig.speechRate,
+      voicevoxEnabled: typeof body.voicevoxEnabled === 'boolean' ? body.voicevoxEnabled : cachedLocalConfig.voicevoxEnabled,
       voicevoxUrl: typeof body.voicevoxUrl === 'string' && body.voicevoxUrl.trim()
-        ? body.voicevoxUrl.trim().replace(/\/+$/, '')
-        : (current.voicevoxUrl || 'http://127.0.0.1:50021')
+        ? sanitizeVoicevoxUrl(body.voicevoxUrl)
+        : cachedLocalConfig.voicevoxUrl
     };
-    // Reset VOICEVOX circuit breaker when settings change
+    cachedLocalConfig = next;
     voicevoxCircuit.checkedAt = 0;
     await writeJsonFileAsync(CONFIG_FILE, next);
-    const envConfigured = Boolean((process.env.GEMINI_API_KEY || '').trim());
+    const envConfigured = Boolean(sanitizeApiKey(process.env.GEMINI_API_KEY));
     return sendJson(res, 200, {
       ...next,
       hasApiKey: Boolean(next.apiKey || envConfigured),
@@ -952,126 +1424,199 @@ async function handleApi(req, res, parsedUrl) {
     });
   }
 
-  if (req.method === 'POST' && pathname === '/api/ai/chat') {
-    const body = await readRequestBody(req);
-    const { saved, effectiveKey: localServerKey } = getEffectiveConfig();
-    const clientKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
-    const fallbackServerKey = IS_CLOUD ? (process.env.GEMINI_API_KEY || '').trim() : localServerKey;
-    const effectiveKey = clientKey || fallbackServerKey;
-    if (!effectiveKey) {
+  if (req.method === 'POST' && pathname === '/api/ai/transcribe') {
+    const rl = checkRateLimit(ip, 'ai', 30, 60000);
+    if (!rl.allowed) {
+      return sendJson(res, 429, { error: '음성 인식 요청이 너무 빠릅니다. 잠시 후 다시 시도해 주세요.' }, { 'Retry-After': String(rl.retryAfterSec) });
+    }
+
+    const body = await readRequestBody(req, 6 * 1024 * 1024);
+    const { apiKey } = resolveRequestApiKey(body);
+    if (!apiKey) {
       return sendJson(res, 400, { error: 'NO_API_KEY', message: '⚙️ 설정에서 본인 Gemini API 키를 먼저 입력해 주세요.' });
     }
-    const requestedModel = resolveValidModel(body.model || saved.model);
-
-    const rawMsg = typeof body.userMessage === 'string' ? body.userMessage.trim() : '';
-    if (!rawMsg) {
-      return sendJson(res, 400, { error: '메시지를 입력해 주세요.' });
-    }
-    if (rawMsg.length > 1000) {
-      return sendJson(res, 400, { error: '메시지는 1,000자 이내로 입력해 주세요.' });
+    const audio = validateAndCleanAudioInput(body.audioBase64, body.mimeType);
+    if (!audio) {
+      return sendJson(res, 400, { error: '녹음된 오디오 데이터가 없습니다.' });
     }
 
     const lang = body.lang === 'en' ? 'en' : 'ja';
-    const persona = (body.persona && typeof body.persona === 'object') ? body.persona : {};
-    const pName = String(persona.name || (lang === 'en' ? 'Alex' : '렌 (レン)')).slice(0, 60);
-    const pRole = String(persona.role || (lang === 'en' ? '뉴욕 동네 친구' : '도쿄 동네 친구 · 반말')).slice(0, 100);
-    const pStyle = String(persona.speechStyle || (lang === 'en' ? 'Natural casual English' : '자연스러운 반말(タメ口)')).slice(0, 300);
-    const pPrompt = String(persona.prompt || (lang === 'en' ? 'A friendly native English speaker' : '친근한 일본인 친구')).slice(0, 400);
+    const lastAi = stripControlChars(body.lastAiMessage, 140);
+    const contextLine = lastAi ? `Context: "${lastAi}". ` : '';
+    const promptText = lang === 'en'
+      ? `${contextLine}Transcribe this Korean learner's English speech accurately (or Korean if spoken). Output JSON {"transcript":"..."} only. Empty string if silent.`
+      : `${contextLine}한국인 학습자의 일본어 음성을 정확히 받아쓰세요(한국어로 말했으면 한국어로). JSON {"transcript":"..."}만 출력. 무음이면 빈 문자열.`;
 
-    const systemInstruction = lang === 'en'
-      ? `You are a real native English speaker chatting naturally with a Korean learner. Do NOT sound like a robot or textbook—talk like a real human.
-
-[Persona]
-- Name: ${pName} (${pRole})
-- Style: ${pStyle}
-- Personality: ${pPrompt}
-
-[Rules]
-1. React genuinely to the user's exact topic and stay on that topic naturally. Never abruptly jump to an unrelated subject.
-2. Reply in natural, conversational English (1–3 sentences) matching your persona's exact tone, and put the natural Korean translation in reply.ko.
-3. STT Tolerance: If the user's English contains slight speech-to-text misrecognitions, infer their real intent from context and keep the conversation flowing.
-4. Detailed Feedback (check) in Korean:
-   - userKo: Translate what the user actually said into Korean as-is.
-   - naturalJp: Write the most natural native English version of what the user meant (fitting ${pRole} tone; NEVER put your own reply here).
-   - naturalReading: Write an easy-to-follow Korean pronunciation guide for naturalJp (e.g., "아이 웬트 투 어 굿 라멘 플레이스 예스터데이").
-   - naturalKo: Natural Korean meaning of naturalJp.
-   - fixPoints: 1–2 key specific edits (before -> after + short Korean note). Empty array [] if already perfect.
-   - reasonKo: 1–2 crisp Korean sentences explaining why native speakers phrase it that way (grammar, prepositions, tone, nuance).`
-      : `당신은 지금부터 아래 설정의 실제 일본인입니다. AI나 챗봇이 아니라 진짜 사람처럼 자연스럽게 일본어로 대화하세요.
-
-[대화 상대 페르소나]
-- 이름: ${pName} (${pRole})
-- 말투: ${pStyle}
-- 성격: ${pPrompt}
-
-[진짜 사람처럼 대화하는 절대 규칙]
-1. 사용자가 방금 한 말의 구체적인 내용에 진심으로 반응하고, 반드시 그 화제를 그대로 이어가세요. 절대 뜬금없이 다른 주제로 넘어가지 마세요.
-2. 실제 일본인이 라인(LINE)이나 일상에서 말하듯 자연스러운 추임새와 자기 생각을 섞어 1~3문장으로 답하세요.
-3. 중요 — 음성 인식(STT) 오인식 보정: 사용자는 한국인이며 마이크로 말할 때 발음이 비슷한 오인식 한자/히라가나가 들어올 수 있습니다. 직전 대화 맥락을 보고 사용자의 원래 의도를 찰떡같이 알아들어 자연스럽게 대화를 이어가세요.
-4. 중요 — 상세 피드백(check) 작성 규칙:
-   - userKo: 사용자가 방금 입력한 일본어를 있는 그대로 자연스러운 한국어로 번역해 주세요 (사용자가 한국어로 말했으면 그대로 뜻 정리).
-   - naturalJp: 사용자가 말하려던 의도를 지금 대화 상대(${pRole}) 관계에 딱 맞는 원어민 일본어 예문으로 다듬어 주세요 (절대 당신의 대답을 적지 마세요).
-   - naturalReading: naturalJp를 초보자도 바로 따라 읽을 수 있게 한글 발음으로 적어 주세요.
-   - naturalKo: naturalJp의 자연스러운 한국어 뜻을 적어 주세요.
-   - fixPoints: 틀렸거나 어색한 부분만 핵심 1~2개 추출 (완벽하면 빈 배열 []).
-   - reasonKo: 왜 그렇게 말해야 하는지 핵심 이유를 1~2문장으로 간결하고 명확하게 설명.`;
-
-    const t0 = Date.now();
-    const contents = buildGeminiContents(body.history, rawMsg);
-    const result = await generateChatWithFailover({
-      systemInstruction,
-      contents,
-      apiKey: effectiveKey,
-      preferredModel: requestedModel
+    const { parsedJson, modelUsed } = await callGeminiJsonWithFailover({
+      models: FAST_MODELS,
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: promptText },
+            { inlineData: { mimeType: audio.mimeType, data: audio.audioBase64 } }
+          ]
+        }
+      ],
+      responseSchema: TRANSCRIBE_RESPONSE_SCHEMA,
+      temperature: 0.1,
+      maxOutputTokens: 120,
+      timeoutMs: 11000,
+      apiKey
     });
 
-    // Record privacy-safe anonymous learning metadata (no text, no API key)
+    return sendJson(res, 200, {
+      transcript: String(parsedJson.transcript || '').trim(),
+      modelUsed
+    });
+  }
+
+  if (req.method === 'POST' && pathname === '/api/ai/chat') {
+    const rl = checkRateLimit(ip, 'ai', 30, 60000);
+    if (!rl.allowed) {
+      return sendJson(res, 429, { error: '대화 요청이 너무 빠릅니다. 잠시 후 다시 보내 주세요.' }, { 'Retry-After': String(rl.retryAfterSec) });
+    }
+
+    const body = await readRequestBody(req, 6 * 1024 * 1024);
+    const { apiKey, savedConfig } = resolveRequestApiKey(body);
+    if (!apiKey) {
+      return sendJson(res, 400, { error: 'NO_API_KEY', message: '⚙️ 설정에서 본인 Gemini API 키를 먼저 입력해 주세요.' });
+    }
+
+    const rawMsg = typeof body.userMessage === 'string' ? stripControlChars(body.userMessage, 1005) : '';
+    if (rawMsg.length > 1000) {
+      return sendJson(res, 400, { error: '메시지는 1,000자 이내로 입력해 주세요.' });
+    }
+    const audio = body.audioBase64 ? validateAndCleanAudioInput(body.audioBase64, body.audioMimeType) : null;
+    if (!rawMsg && !audio) {
+      return sendJson(res, 400, { error: '메시지를 입력해 주세요.' });
+    }
+
+    const lang = body.lang === 'en' ? 'en' : 'ja';
+    const level = ['beginner', 'intermediate', 'native'].includes(body.level) ? body.level : 'intermediate';
+    const preferred = resolveValidModel(body.model || savedConfig.model);
+    const modelChain = [preferred, ...FAST_MODELS].filter((m, idx, arr) => arr.indexOf(m) === idx);
+    const attempts = [...modelChain, modelChain[0]];
+
+    const { pName, systemInstruction } = buildSystemInstruction({
+      lang,
+      level,
+      persona: body.persona,
+      hasAudio: Boolean(audio)
+    });
+
+    const t0 = Date.now();
+    const audioPart = audio ? { inlineData: { mimeType: audio.mimeType, data: audio.audioBase64 } } : null;
+    const contents = buildGeminiContents(body.history, rawMsg, audioPart);
+
+    const { parsedJson, modelUsed } = await callGeminiJsonWithFailover({
+      models: attempts,
+      systemInstruction,
+      contents,
+      responseSchema: CHAT_RESPONSE_SCHEMA,
+      temperature: 0.75,
+      maxOutputTokens: 840,
+      timeoutMs: audio ? 12000 : 9000,
+      apiKey
+    });
+
+    const normalized = normalizeChatResponse(parsedJson, rawMsg, Boolean(audio && !rawMsg));
+
     recordAnonymousEvent({
       anonId: body.anonId,
       lang,
-      personaId: persona.id || pName,
-      modelUsed: result.modelUsed,
-      checkStatus: result?.check?.status,
-      fixCount: Array.isArray(result?.check?.fixPoints) ? result.check.fixPoints.length : 0,
+      personaId: body.persona?.id || pName,
+      modelUsed,
+      checkStatus: normalized.check.status,
+      fixCount: normalized.check.fixPoints.length,
       latencyMs: Date.now() - t0,
-      hadHangul: /[\uAC00-\uD7A3]/.test(rawMsg)
+      hadHangul: /[\uAC00-\uD7A3]/.test(normalized.userTranscript)
     });
 
-    return sendJson(res, 200, result);
+    return sendJson(res, 200, { ...normalized, modelUsed });
   }
 
-  sendJson(res, 404, { error: 'API endpoint not found' });
+  return sendJson(res, 404, { error: 'API endpoint not found' });
 }
 
+// ---------- High-Speed Gzip + ETag Static File Server ----------
 function serveStatic(req, res, parsedUrl) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { ...BASE_SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Method Not Allowed');
+  }
+
   let reqPath;
   try {
     reqPath = decodeURIComponent(parsedUrl.pathname);
   } catch (_) {
-    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.writeHead(400, { ...BASE_SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Bad Request');
+  }
+  if (reqPath.includes('\0')) {
+    res.writeHead(400, { ...BASE_SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end('Bad Request');
   }
   if (reqPath === '/') reqPath = '/index.html';
   if (reqPath === '/stats') reqPath = '/stats.html';
+
   const normalized = path.normalize(reqPath).replace(/^(\.\.[/\\])+/, '');
   const filePath = path.join(PUBLIC_DIR, normalized);
-
   const rel = path.relative(PUBLIC_DIR, filePath);
   if (rel.startsWith('..') || path.isAbsolute(rel)) {
-    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.writeHead(403, { ...BASE_SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end('Forbidden');
   }
 
   fs.stat(filePath, (err, stats) => {
     if (err || !stats.isFile()) {
-      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.writeHead(404, { ...BASE_SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
       return res.end('Not Found');
     }
+
     const ext = path.extname(filePath).toLowerCase();
-    res.writeHead(200, {
+    const etag = `W/"${stats.size}-${Math.trunc(stats.mtimeMs)}"`;
+    const headers = {
+      ...BASE_SECURITY_HEADERS,
       'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
-      'Cache-Control': 'no-cache'
-    });
+      'Cache-Control': 'no-cache',
+      'ETag': etag
+    };
+    if (ext === '.html') {
+      headers['Content-Security-Policy'] = HTML_CSP;
+    }
+
+    if (req.headers['if-none-match'] === etag) {
+      res.writeHead(304, headers);
+      return res.end();
+    }
+
+    if (COMPRESSIBLE_EXTS.has(ext) && stats.size <= 512 * 1024) {
+      let entry = staticAssetCache.get(filePath);
+      if (!entry || entry.mtimeMs !== stats.mtimeMs || entry.size !== stats.size) {
+        try {
+          const raw = fs.readFileSync(filePath);
+          const gzip = zlib.gzipSync(raw, { level: 6 });
+          entry = { raw, gzip, mtimeMs: stats.mtimeMs, size: stats.size };
+          staticAssetCache.set(filePath, entry);
+        } catch (_) {
+          entry = null;
+        }
+      }
+      if (entry) {
+        const acceptsGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
+        const payload = acceptsGzip ? entry.gzip : entry.raw;
+        headers['Vary'] = 'Accept-Encoding';
+        headers['Content-Length'] = payload.length;
+        if (acceptsGzip) headers['Content-Encoding'] = 'gzip';
+        res.writeHead(200, headers);
+        if (req.method === 'HEAD') return res.end();
+        return res.end(payload);
+      }
+    }
+
+    headers['Content-Length'] = stats.size;
+    res.writeHead(200, headers);
     if (req.method === 'HEAD') return res.end();
     const stream = fs.createReadStream(filePath);
     stream.on('error', () => {
@@ -1082,32 +1627,29 @@ function serveStatic(req, res, parsedUrl) {
   });
 }
 
-// Clean up any legacy corrupted state & retired model names on boot
-try {
-  if (fs.existsSync(CONFIG_FILE)) {
-    const cfg = readJsonFile(CONFIG_FILE, DEFAULT_CONFIG);
-    const fixedModel = resolveValidModel(cfg.model);
-    if (cfg.model !== fixedModel) {
-      cfg.model = fixedModel;
-      fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf8');
+// ---------- Startup Sanitization ----------
+if (!IS_CLOUD) {
+  try {
+    if (fs.existsSync(CONFIG_FILE)) {
+      fs.writeFileSync(CONFIG_FILE, JSON.stringify(cachedLocalConfig, null, 2), 'utf8');
     }
-  }
-  if (fs.existsSync(PROGRESS_FILE)) {
-    const st = readJsonFile(PROGRESS_FILE, DEFAULT_STATE);
-    st.conversations = sanitizeConversationsMap(st.conversations);
-    // If last turn in any conversation is an orphaned user turn (check === null & no AI reply after it), remove that trailing orphan
-    for (const [k, arr] of Object.entries(st.conversations)) {
-      while (arr.length > 0 && arr[arr.length - 1].role === 'user') {
-        arr.pop();
+    if (fs.existsSync(PROGRESS_FILE)) {
+      const st = readJsonFileSync(PROGRESS_FILE, DEFAULT_STATE);
+      st.conversations = sanitizeConversationsMap(st.conversations);
+      for (const [k, arr] of Object.entries(st.conversations)) {
+        while (arr.length > 0 && arr[arr.length - 1].role === 'user') {
+          arr.pop();
+        }
+        if (arr.length === 0) delete st.conversations[k];
       }
-      if (arr.length === 0) delete st.conversations[k];
+      fs.writeFileSync(PROGRESS_FILE, JSON.stringify(st, null, 2), 'utf8');
     }
-    fs.writeFileSync(PROGRESS_FILE, JSON.stringify(st, null, 2), 'utf8');
+  } catch (e) {
+    console.error('[Startup Sanitize]:', e.message);
   }
-} catch (e) {
-  console.error('[Startup Sanitize]:', e.message);
 }
 
+// ---------- Server Bootstrap & Hardened Timeouts ----------
 const server = http.createServer(async (req, res) => {
   try {
     const parsedUrl = new URL(req.url, `http://localhost:${PORT}`);
@@ -1123,6 +1665,21 @@ const server = http.createServer(async (req, res) => {
     }
   }
 });
+
+server.headersTimeout = 15000;
+server.requestTimeout = 25000;
+server.keepAliveTimeout = 5000;
+
+async function gracefulShutdown() {
+  server.close();
+  try {
+    await Promise.allSettled([...writeQueues.values()]);
+  } catch (_) {}
+  process.exit(0);
+}
+
+process.on('SIGTERM', gracefulShutdown);
+process.on('SIGINT', gracefulShutdown);
 
 server.listen(PORT, HOST, () => {
   console.log(`\n==================================================`);

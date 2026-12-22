@@ -2,7 +2,9 @@
 <html lang="ko">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#FFFFFF" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
   <title>はるか</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%231D1D1F'/%3E%3Ctext x='32' y='43' text-anchor='middle' font-size='30' font-weight='700' fill='%23FFFFFF' font-family='sans-serif'%3Eは%3C/text%3E%3C/svg%3E" />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css" />
@@ -16,15 +18,15 @@
       <div class="header-inner">
         <div class="partner-header">
           <span class="header-avatar" id="headerAvatar">🎧</span>
-          <div>
+          <div class="partner-meta">
             <div class="header-name" id="headerName">렌 (レン)</div>
             <div class="header-sub" id="headerSub">도쿄 친구 · 반말</div>
           </div>
         </div>
         <div class="header-actions">
           <div class="lang-switch" id="langSwitch" role="group" aria-label="대화 언어 선택">
-            <button class="lang-btn active" data-lang="ja" type="button">🇯🇵 일본어</button>
-            <button class="lang-btn" data-lang="en" type="button">🇺🇸 영어</button>
+            <button class="lang-btn active" data-lang="ja" type="button">🇯🇵 <span class="lang-full">일본어</span><span class="lang-short">일</span></button>
+            <button class="lang-btn" data-lang="en" type="button">🇺🇸 <span class="lang-full">영어</span><span class="lang-short">영</span></button>
           </div>
           <button id="btnReset" class="icon-btn" type="button" title="새 대화">↺</button>
           <button id="btnSettings" class="icon-btn" type="button" title="설정">
@@ -39,9 +41,10 @@
       <div class="chat-column" id="chatMessages"></div>
     </main>
 
-    <!-- Bottom Dock: 6 Persona Pills + Gemini Floating Input -->
+    <!-- Bottom Dock: Compact Topic Chips + 6 Persona Pills + Gemini Floating Input -->
     <footer class="bottom-dock">
       <div class="dock-inner">
+        <div class="topic-chips hidden" id="topicChips" aria-label="추천 대화 주제"></div>
         <div class="persona-bar" id="personaBar" role="tablist" aria-label="대화 상대 선택"></div>
 
         <form id="chatForm" class="input-pill">
@@ -53,9 +56,13 @@
             placeholder="일본어로 편하게 말해 보세요..."
             autocomplete="off"
           />
-          <button id="btnMicStart" class="mic-btn" type="button" title="말하기 시작">🎙️ 시작</button>
-          <button id="btnMicStop" class="mic-btn stop" type="button" title="말하기 끝" disabled>⏹️ 끝</button>
-          <button id="btnSend" class="send-circle" type="submit" aria-label="전송">↑</button>
+          <div class="input-actions">
+            <div class="mic-group">
+              <button id="btnMicStart" class="mic-btn" type="button" title="말하기 시작">🎙️ 시작</button>
+              <button id="btnMicStop" class="mic-btn stop" type="button" title="말하기 끝" disabled>⏹️ 끝</button>
+            </div>
+            <button id="btnSend" class="send-circle" type="submit" aria-label="전송">↑</button>
+          </div>
         </form>
       </div>
     </footer>
@@ -92,13 +99,37 @@
         </div>
 
         <div class="field">
+          <label for="selectLevel">대화 난이도 (일본어 · 영어 공통)</label>
+          <select id="selectLevel">
+            <option value="beginner">입문 (JLPT N5 / 기초 영어 · 짧고 쉽게)</option>
+            <option value="intermediate" selected>일상 (JLPT N3 / 중급 회화 · 추천)</option>
+            <option value="native">원어민 (JLPT N1 / 네이티브 · 구어체)</option>
+          </select>
+        </div>
+
+        <div class="field">
           <label for="rangeSpeed">말하기 속도 <strong id="speedVal">1.15x</strong></label>
           <input id="rangeSpeed" type="range" min="0.8" max="1.6" step="0.05" value="1.15" />
         </div>
 
         <label class="switch-row">
           <span>AI 대답 자동으로 읽어주기</span>
-          <input type="checkbox" id="toggleAutoSpeak" />
+          <input type="checkbox" id="toggleAutoSpeak" checked />
+        </label>
+
+        <label class="switch-row">
+          <span>말하기 끝나면 바로 전송 (2배 빠름)</span>
+          <input type="checkbox" id="toggleVoiceAutoSend" checked />
+        </label>
+
+        <label class="switch-row">
+          <span>히라가나 · 발음 읽기 함께 보기</span>
+          <input type="checkbox" id="toggleReading" checked />
+        </label>
+
+        <label class="switch-row">
+          <span>대화 주제 추천 칩 작게 보기</span>
+          <input type="checkbox" id="toggleTopicChips" checked />
         </label>
 
         <label class="switch-row">
@@ -112,6 +143,14 @@
             <input type="checkbox" id="toggleVoicevox" checked />
           </label>
           <div id="vvStatus" class="vv-note"></div>
+        </div>
+
+        <div class="settings-footer-link">
+          <button id="btnAdminStats" class="stats-link" type="button">🔒 관리자 통계 보기 (PIN)</button>
+          <div id="adminPinRow" class="admin-pin-row hidden">
+            <input id="inputAdminPin" type="password" inputmode="numeric" maxlength="4" placeholder="비밀번호 4자리" autocomplete="off" />
+            <button id="btnConfirmAdminPin" class="primary-btn small" type="button">열기</button>
+          </div>
         </div>
       </div>
       <div class="modal-foot">

@@ -12,7 +12,9 @@ window.KOTOBA_DATA = {
       prompt: '카페, 음악, 애니, 맛집, 일상 고민 등 무엇이든 편하게 수다 떠는 20대 도쿄 친구입니다.',
       defaultOpening: {
         jp: 'やっほー！元気してた？今日なんか面白いことあった？',
-        ko: '야호! 잘 지냈어? 오늘 뭐 재밌는 일 있었어?'
+        reading: 'やっほー！げんきしてた？きょうなんかおもしろいことあった？',
+        ko: '야호! 잘 지냈어? 오늘 뭐 재밌는 일 있었어?',
+        suggestions: ['今日はカフェに行ったよ', '最近アニメにハマってる', 'ちょっと疲れた〜']
       }
     },
     {
@@ -26,7 +28,9 @@ window.KOTOBA_DATA = {
       prompt: '학생이 자신감을 갖고 말할 수 있도록 따뜻하게 격려하며 꼼꼼하게 문법·뉘앙스를 짚어 주는 일본어 튜터입니다.',
       defaultOpening: {
         jp: 'こんにちは！今日も会えて嬉しいです。最近はどんなことをして過ごしていますか？',
-        ko: '안녕하세요! 오늘도 만나서 반가워요. 요즘은 어떻게 지내고 계신가요?'
+        reading: 'こんにちは！きょうもあえてうれしいです。さいきんはどんなことをしてすごしていますか？',
+        ko: '안녕하세요! 오늘도 만나서 반가워요. 요즘은 어떻게 지내고 계신가요?',
+        suggestions: ['日本語を勉強しています', '週末に映画を見ました', '美味しいお店に行きました']
       }
     },
     {
@@ -40,7 +44,9 @@ window.KOTOBA_DATA = {
       prompt: '도쿄 IT 기업의 팀장이자 면접관입니다. 취업 면접, 업무 보고, 일정 조율 등 실전 비즈니스 일본어를 연습시켜 줍니다.',
       defaultOpening: {
         jp: 'お疲れ様です。先ほどの件、進捗はいかがですか？何か課題があれば遠慮なく共有してください。',
-        ko: '수고하십니다. 아까 그 건 진행 상황은 어떤가요? 이슈가 있으면 편하게 공유해 주세요.'
+        reading: 'おつかれさまです。さきほどのけん、しんちょくはいかがですか？なにかかだいがあればえんりょなくきょうゆうしてください。',
+        ko: '수고하십니다. 아까 그 건 진행 상황은 어떤가요? 이슈가 있으면 편하게 공유해 주세요.',
+        suggestions: ['順調に進んでいます', '一点相談があります', '明日までに完了予定です']
       }
     },
     {
@@ -54,7 +60,9 @@ window.KOTOBA_DATA = {
       prompt: '에너지 넘치고 먹는 얘기, 여행 얘기, 소소한 수다를 좋아하는 오사카 출신 20대 친구입니다.',
       defaultOpening: {
         jp: 'おっ、きたきた！調子どう？今日もう美味しいもん食べた？',
-        ko: '오, 왔구나 왔어! 컨디션 어때? 오늘 벌써 맛있는 거 먹었어?'
+        reading: 'おっ、きたきた！ちょうしどう？きょうもうおいしいもんたべた？',
+        ko: '오, 왔구나 왔어! 컨디션 어때? 오늘 벌써 맛있는 거 먹었어?',
+        suggestions: ['ラーメン食べたよ！', 'まだお腹すいてる', '大阪のおすすめ教えて']
       }
     },
     {
@@ -68,7 +76,9 @@ window.KOTOBA_DATA = {
       prompt: '마트, 카페, 식당, 호텔 등 어떤 매장 상황이든 실제 일본 점원처럼 리얼하게 응대합니다.',
       defaultOpening: {
         jp: 'いらっしゃいませ！本日何かお探しでしょうか？ご案内いたしますよ。',
-        ko: '어서 오세요! 오늘 찾으시는 물건이 있으신가요? 안내해 드릴게요.'
+        reading: 'いらっしゃいませ！ほんじつなにかおさがしでしょうか？ごあんないいたしますよ。',
+        ko: '어서 오세요! 오늘 찾으시는 물건이 있으신가요? 안내해 드릴게요.',
+        suggestions: ['アイスラテを一つください', 'おすすめはどれですか？', 'お会計お願いします']
       }
     },
     {
@@ -82,7 +92,9 @@ window.KOTOBA_DATA = {
       prompt: 'AI 시대, 영화·책 비평, 사회 문화, 가치관 등 깊이 있는 주제로 생각을 주고받는 일본인 파트너입니다.',
       defaultOpening: {
         jp: '最近、AIが人間の仕事や創作に与える影響って本当に大きいですよね。この変化、ポジティブに見ていますか？',
-        ko: '요즘 AI가 인간의 일이나 창작에 미치는 영향이 정말 크죠. 이 변화를 긍정적으로 보시나요?'
+        reading: 'さいきん、AIがにんげんのしごとやそうさくにあたえるえいきょうってほんとうにおおきいですよね。このへんか、ポジティブにみていますか？',
+        ko: '요즘 AI가 인간의 일이나 창작에 미치는 영향이 정말 크죠. 이 변화를 긍정적으로 보시나요?',
+        suggestions: ['便利になると思います', '少し不安もあります', '人間らしさが大事ですね']
       }
     }
   ],
@@ -98,7 +110,9 @@ window.KOTOBA_DATA = {
       prompt: 'A fun, easygoing 20s friend living in New York who loves coffee, movies, food, music, and casual everyday chats.',
       defaultOpening: {
         jp: "Hey! How's it going? Anything fun happen today?",
-        ko: '안녕! 잘 지내? 오늘 뭐 재밌는 일 있었어?'
+        reading: '헤이! 하우즈 잇 고잉? 애니띵 펀 해픈 투데이?',
+        ko: '안녕! 잘 지내? 오늘 뭐 재밌는 일 있었어?',
+        suggestions: ['I went to a great cafe!', 'Just chilling today', 'Watched a cool movie']
       }
     },
     {
@@ -111,7 +125,9 @@ window.KOTOBA_DATA = {
       prompt: 'A friendly, patient English speaking coach who keeps conversations flowing naturally while giving super helpful phrasing tips.',
       defaultOpening: {
         jp: "Hi there! So glad to see you today. What's been on your mind lately?",
-        ko: '안녕하세요! 오늘 만나서 정말 반가워요. 요즘 어떤 일들이 있었나요?'
+        reading: '하이 데어! 소 글래드 투 씨 유 투데이. 왓츠 빈 온 유어 마인드 레이틀리?',
+        ko: '안녕하세요! 오늘 만나서 정말 반가워요. 요즘 어떤 일들이 있었나요?',
+        suggestions: ['I want to improve my English', 'Work has been busy lately', 'Planning a trip soon']
       }
     },
     {
@@ -124,7 +140,9 @@ window.KOTOBA_DATA = {
       prompt: 'A tech team lead and interviewer in San Francisco helping practice job interviews, standups, and workplace communication.',
       defaultOpening: {
         jp: "Hi, thanks for making time today. How's the project coming along on your end?",
-        ko: '안녕하세요, 오늘 시간 내주셔서 감사합니다. 담당하신 프로젝트 진행 상황은 어떤가요?'
+        reading: '하이, 땡스 포 메이킹 타임 투데이. 하우즈 더 프로젝트 커밍 얼롱 온 유어 엔드?',
+        ko: '안녕하세요, 오늘 시간 내주셔서 감사합니다. 담당하신 프로젝트 진행 상황은 어떤가요?',
+        suggestions: ["It's right on schedule", 'I ran into a small blocker', 'Can we review the timeline?']
       }
     },
     {
@@ -137,7 +155,9 @@ window.KOTOBA_DATA = {
       prompt: 'A cheerful Londoner who loves travel, tea, indie films, and lighthearted banter.',
       defaultOpening: {
         jp: "Hey mate! How's your week treating you so far? Done anything nice?",
-        ko: '안녕! 이번 주 어떻게 보내고 있어? 뭐 즐거운 일 했어?'
+        reading: '헤이 메이트! 하우즈 유어 위크 트리팅 유 소 파? 던 애니띵 나이스?',
+        ko: '안녕! 이번 주 어떻게 보내고 있어? 뭐 즐거운 일 했어?',
+        suggestions: ['Grabbed some great food', 'Pretty busy this week', 'Any London tips?']
       }
     },
     {
@@ -150,7 +170,9 @@ window.KOTOBA_DATA = {
       prompt: 'A real-world cafe barista, supermarket clerk, and restaurant server for practical travel and daily-life English.',
       defaultOpening: {
         jp: 'Hey, welcome in! What can I get started for you today?',
-        ko: '어서 오세요! 오늘 어떤 걸로 도와드릴까요?'
+        reading: '헤이, 웰컴 인! 왓 캔 아이 겟 스타티드 포 유 투데이?',
+        ko: '어서 오세요! 오늘 어떤 걸로 도와드릴까요?',
+        suggestions: ['One iced latte, please', "What's your best seller?", 'For here, please']
       }
     },
     {
@@ -163,7 +185,9 @@ window.KOTOBA_DATA = {
       prompt: 'An insightful conversation partner who loves discussing tech, society, books, movies, and big ideas.',
       defaultOpening: {
         jp: "I've been thinking lately—do you think AI will make learning foreign languages less necessary, or even more valuable?",
-        ko: '요즘 이런 생각이 들던데, AI가 발전하면 외국어를 배우는 게 덜 필요해질까요, 아니면 오히려 더 가치 있어질까요?'
+        reading: '아이브 빈 띵킹 레이틀리—두 유 띵크 에이아이가 메이크 러닝 포린 랭귀지스 레스 네서서리, 오어 이븐 모어 밸류어블?',
+        ko: '요즘 이런 생각이 들던데, AI가 발전하면 외국어를 배우는 게 덜 필요해질까요, 아니면 오히려 더 가치 있어질까요?',
+        suggestions: ['Human connection still matters', 'AI is a great learning tool', 'Both sides have a point']
       }
     }
   ]

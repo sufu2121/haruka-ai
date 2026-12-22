@@ -32,12 +32,30 @@
     .fill.green { background:var(--green); }
     .fill.amber { background:var(--amber); }
     .note { font-size:0.78rem; color:var(--ink2); }
+    .hidden { display:none !important; }
+    .pin-gate { max-width:360px; margin:80px auto; background:#fff; border-radius:24px; padding:28px 24px; text-align:center; box-shadow:0 12px 36px rgba(0,0,0,0.08); }
+    .pin-gate h2 { margin:8px 0 6px; font-size:1.15rem; }
+    .pin-gate p { margin:0 0 18px; font-size:0.84rem; color:var(--ink2); }
+    .pin-input { width:160px; padding:12px 14px; font-size:1.25rem; text-align:center; letter-spacing:0.35em; border-radius:14px; border:1px solid #D2D2D7; font-family:inherit; }
+    .pin-err { margin-top:10px; font-size:0.8rem; color:#FF3B30; min-height:18px; }
     @media (max-width:760px) { .kpis, .grid2 { grid-template-columns:1fr 1fr; } }
     @media (max-width:520px) { .kpis, .grid2 { grid-template-columns:1fr; } }
   </style>
 </head>
 <body>
-  <div class="wrap">
+  <div id="pinGate" class="pin-gate">
+    <div class="brand">SIWOL · ADMIN</div>
+    <h2>🔒 관리자 전용 통계</h2>
+    <p>비밀번호 4자리를 입력해 주세요.</p>
+    <form id="pinForm" style="display:flex;flex-direction:column;align-items:center;gap:12px;">
+      <input id="pinInput" class="pin-input" type="password" inputmode="numeric" maxlength="4" placeholder="••••" autocomplete="off" autofocus />
+      <button class="btn dark" type="submit" style="width:160px;">잠금 해제</button>
+    </form>
+    <div id="pinErr" class="pin-err"></div>
+    <div style="margin-top:14px;"><a class="note" href="/" style="text-decoration:none;">← 대화로 돌아가기</a></div>
+  </div>
+
+  <div id="statsWrap" class="wrap hidden">
     <header class="top">
       <div>
         <div class="brand">SIWOL · ANALYTICS</div>
@@ -46,7 +64,7 @@
       </div>
       <div class="actions">
         <a class="btn" href="/">← 대화로 돌아가기</a>
-        <a class="btn dark" href="/api/stats.csv">📥 CSV 다운로드</a>
+        <button id="csvBtn" class="btn dark" type="button">📥 CSV 다운로드</button>
       </div>
     </header>
 
@@ -104,18 +122,35 @@
       }).join('');
     }
 
-    fetch('/api/stats')
-      .then((r) => {
+    let activePin = '';
+
+    async function loadStats(pin) {
+      const errEl = document.getElementById('pinErr');
+      errEl.textContent = '';
+      try {
+        const r = await fetch('/api/stats', { headers: { 'X-Admin-Pin': pin } });
+        if (r.status === 401 || r.status === 429) {
+          const errBody = await r.json().catch(() => ({}));
+          try { sessionStorage.removeItem('haruka_admin_pin'); } catch (_) {}
+          errEl.textContent = errBody.message || '비밀번호가 올바르지 않습니다.';
+          document.getElementById('pinInput').value = '';
+          document.getElementById('pinInput').focus();
+          return;
+        }
         if (!r.ok) throw new Error('HTTP ' + r.status);
-        return r.json();
-      })
-      .then((d) => {
+        const d = await r.json();
+        activePin = pin;
+        try { sessionStorage.setItem('haruka_admin_pin', pin); } catch (_) {}
+        document.getElementById('pinGate').classList.add('hidden');
+        document.getElementById('statsWrap').classList.remove('hidden');
+
         document.getElementById('kTurns').textContent = `${d.totalTurns}턴`;
         document.getElementById('kUsers').textContent = `${d.uniqueUsers}명`;
         document.getElementById('kLatency').textContent = d.avgLatencyMs ? `${(d.avgLatencyMs / 1000).toFixed(2)}s` : '-';
         document.getElementById('kPerfect').textContent = `${d.perfectRate}%`;
+        const errPart = d.lastSupabaseError ? ` · ⚠️ Supabase 오류: ${d.lastSupabaseError}` : '';
         document.getElementById('storageNote').textContent =
-          `저장소: ${d.storage === 'supabase' ? 'Supabase 클라우드 DB (영구 저장)' : '로컬 data/analytics.jsonl'} · 대화 원문 및 API 키 미수집 (완전 익명)`;
+          `저장소: ${d.storage === 'supabase' ? 'Supabase 클라우드 DB (영구 저장)' : '임시 로컬 파일 (Render 영구 저장은 Supabase 환경변수 연결 필요)'} · 대화 원문 및 API 키 미수집 (완전 익명)${errPart}`;
 
         renderBars('langBars', [['🇯🇵 일본어', d.byLang.ja || 0], ['🇺🇸 영어', d.byLang.en || 0]], d.totalTurns, 'blue');
         renderBars('statusBars', [
@@ -125,10 +160,44 @@
         ], d.totalTurns, 'green');
         renderBars('personaBars', Object.entries(d.byPersona || {}).sort((a, b) => b[1] - a[1]), d.totalTurns);
         renderBars('modelBars', Object.entries(d.byModel || {}).sort((a, b) => b[1] - a[1]), d.totalTurns, 'amber');
-      })
-      .catch(() => {
-        document.getElementById('storageNote').textContent = '⚠️ 통계를 불러오지 못했습니다. 서버 연결을 확인해 주세요.';
-      });
+      } catch (_) {
+        errEl.textContent = '⚠️ 서버 연결에 실패했습니다.';
+      }
+    }
+
+    document.getElementById('csvBtn').addEventListener('click', async () => {
+      if (!activePin) return;
+      try {
+        const r = await fetch('/api/stats.csv', { headers: { 'X-Admin-Pin': activePin } });
+        if (!r.ok) throw new Error('CSV download failed');
+        const blob = await r.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'haruka-learning-analytics.csv';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      } catch (_) {
+        alert('CSV 다운로드에 실패했습니다.');
+      }
+    });
+
+    document.getElementById('pinForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const pin = document.getElementById('pinInput').value.trim();
+      if (pin.length !== 4) {
+        document.getElementById('pinErr').textContent = '비밀번호 4자리를 입력해 주세요.';
+        return;
+      }
+      loadStats(pin);
+    });
+
+    try {
+      const savedPin = sessionStorage.getItem('haruka_admin_pin');
+      if (savedPin && savedPin.length === 4) loadStats(savedPin);
+    } catch (_) {}
   </script>
 </body>
 </html>

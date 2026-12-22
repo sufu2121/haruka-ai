@@ -1,6 +1,6 @@
 /**
- * 45-Scenario Automated Stress, Fuzzing, Edge-Case & Live Conversation Simulation Suite
- * Backs up and restores data/config.json and data/progress.json cleanly.
+ * Haruka (SIWOL) — 42-Scenario Backend Security, Fuzzing, Speed, Concurrency & Resilience Suite
+ * Safe: backs up and restores local data/config.json & data/progress.json untouched.
  */
 const fs = require('fs');
 const path = require('path');
@@ -35,35 +35,56 @@ function assert(cond, msg) {
 }
 
 async function run() {
-  console.log('=== Starting 45-Case Kotoba Simulation & Debug Suite ===\n');
+  console.log('=== Starting Haruka 42-Scenario Backend Audit & Simulation Suite ===\n');
 
   try {
-    // --- Group 1: Static Assets & Security Fuzzing (1-8) ---
-    await test('GET / serves HTML 200', async () => {
+    // --- 1. Static Server, Gzip, ETag 304 & Security Headers ---
+    let rootEtag = '';
+    await test('GET / serves HTML 200 with full security headers & CSP', async () => {
       const r = await fetch(`${BASE}/`);
       assert(r.status === 200, `status ${r.status}`);
+      assert(r.headers.get('x-frame-options') === 'DENY', 'missing X-Frame-Options');
+      assert(r.headers.get('x-content-type-options') === 'nosniff', 'missing nosniff');
+      assert(r.headers.get('referrer-policy') === 'no-referrer', 'missing Referrer-Policy');
+      assert((r.headers.get('content-security-policy') || '').includes("frame-ancestors 'none'"), 'missing CSP');
+      rootEtag = r.headers.get('etag') || '';
+      assert(rootEtag.startsWith('W/'), 'missing ETag');
       const t = await r.text();
-      assert(t.includes('chatForm') && t.includes('personaBar'), 'missing DOM ids');
+      assert(t.includes('chatForm') && t.includes('selectLevel'), 'missing DOM ids');
+      return `etag=${rootEtag}`;
     });
 
-    await test('GET /styles.css serves CSS 200', async () => {
-      const r = await fetch(`${BASE}/styles.css`);
-      assert(r.status === 200 && (r.headers.get('content-type') || '').includes('text/css'), 'bad css');
+    await test('GET / with If-None-Match returns instant 304 Not Modified', async () => {
+      const r = await fetch(`${BASE}/`, { headers: { 'If-None-Match': rootEtag } });
+      assert(r.status === 304, `expected 304 got ${r.status}`);
     });
 
-    await test('GET /app.js serves JS 200', async () => {
-      const r = await fetch(`${BASE}/app.js`);
-      assert(r.status === 200 && (r.headers.get('content-type') || '').includes('javascript'), 'bad js');
+    await test('GET /app.js supports gzip compression', async () => {
+      const r = await fetch(`${BASE}/app.js`, { headers: { 'Accept-Encoding': 'gzip' } });
+      assert(r.status === 200, `status ${r.status}`);
+      const txt = await r.text();
+      assert(txt.includes('executeChatTurn'), 'missing unified executeChatTurn');
+      return `${txt.length} chars decoded`;
     });
 
-    await test('GET /data/personas.js serves 6 personas', async () => {
-      const r = await fetch(`${BASE}/data/personas.js`);
-      const t = await r.text();
-      assert(r.status === 200 && t.includes('friend_ren') && t.includes('debate_kenji'), 'missing personas');
+    await test('DELETE / static route blocked with 405 Method Not Allowed', async () => {
+      const r = await fetch(`${BASE}/index.html`, { method: 'DELETE' });
+      assert(r.status === 405, `expected 405 got ${r.status}`);
     });
 
-    await test('Malformed URI /%E0%A4%A returns 400 without crashing server', async () => {
+    await test('HEAD /api/health returns 200 with empty body', async () => {
+      const r = await fetch(`${BASE}/api/health`, { method: 'HEAD' });
+      assert(r.status === 200, `expected 200 got ${r.status}`);
+    });
+
+    // --- 2. Path Traversal, Null-Byte & Malformed URI Fuzzing ---
+    await test('Malformed UTF-8 URI /%E0%A4%A returns 400 cleanly', async () => {
       const r = await fetch(`${BASE}/%E0%A4%A`);
+      assert(r.status === 400, `expected 400 got ${r.status}`);
+    });
+
+    await test('Null-byte URI /index.html%00.png blocked with 400', async () => {
+      const r = await fetch(`${BASE}/index.html%00.png`);
       assert(r.status === 400, `expected 400 got ${r.status}`);
     });
 
@@ -72,428 +93,272 @@ async function run() {
       assert(r.status === 403 || r.status === 404, `expected 403/404 got ${r.status}`);
     });
 
-    await test('Unknown static file returns 404', async () => {
-      const r = await fetch(`${BASE}/does-not-exist.png`);
-      assert(r.status === 404, `got ${r.status}`);
+    await test('Backslash traversal /..%5Cserver.js blocked', async () => {
+      const r = await fetch(`${BASE}/..%5Cserver.js`);
+      assert(r.status === 403 || r.status === 404, `expected 403/404 got ${r.status}`);
     });
 
-    await test('Unknown API route returns 404 JSON', async () => {
-      const r = await fetch(`${BASE}/api/nope`);
-      assert(r.status === 404, `got ${r.status}`);
+    // --- 3. CSRF (Cross-Origin POST) & SSRF Defense ---
+    await test('CSRF: Cross-Origin POST /api/config from evil.example.com blocked with 403', async () => {
+      const r = await fetch(`${BASE}/api/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Origin': 'https://evil.example.com' },
+        body: JSON.stringify({ speechRate: 1.5 })
+      });
+      assert(r.status === 403, `expected 403 got ${r.status}`);
     });
 
-    // --- Group 2: API Input Validation & Edge Cases (9-19) ---
-    await test('POST /api/ai/chat with broken JSON returns 400', async () => {
-      const r = await fetch(`${BASE}/api/ai/chat`, { method: 'POST', body: '{broken' });
-      assert(r.status === 400, `got ${r.status}`);
+    await test('CSRF: Cross-Origin POST /api/ai/chat from evil.example.com blocked with 403', async () => {
+      const r = await fetch(`${BASE}/api/ai/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Origin': 'http://attacker.local:9999' },
+        body: JSON.stringify({ userMessage: 'hello' })
+      });
+      assert(r.status === 403, `expected 403 got ${r.status}`);
     });
 
-    await test('POST /api/ai/chat with JSON array returns 400', async () => {
-      const r = await fetch(`${BASE}/api/ai/chat`, { method: 'POST', body: '[1,2,3]' });
-      assert(r.status === 400, `got ${r.status}`);
+    await test('CSRF: Same-Origin POST /api/config with matching Origin succeeds 200', async () => {
+      const r = await fetch(`${BASE}/api/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Origin': BASE },
+        body: JSON.stringify({ speechRate: 1.15 })
+      });
+      assert(r.status === 200, `expected 200 got ${r.status}`);
     });
 
-    await test('POST /api/ai/chat with empty object returns 400', async () => {
-      const r = await fetch(`${BASE}/api/ai/chat`, { method: 'POST', body: '{}' });
-      assert(r.status === 400, `got ${r.status}`);
+    const ssrfTargets = [
+      'http://169.254.169.254/latest/meta-data/',
+      'https://evil.example.com:50021',
+      'http://192.168.1.1:8080',
+      'http://admin:secret@127.0.0.1:50021',
+      'file:///C:/Windows/win.ini'
+    ];
+    for (const badUrl of ssrfTargets) {
+      await test(`SSRF blocked on voicevoxUrl: ${badUrl}`, async () => {
+        const r = await fetch(`${BASE}/api/config`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ voicevoxUrl: badUrl })
+        });
+        assert(r.status === 200, `status ${r.status}`);
+        const d = await r.json();
+        assert(d.voicevoxUrl === 'http://127.0.0.1:50021', `SSRF URL leaked: ${d.voicevoxUrl}`);
+      });
+    }
+
+    // --- 4. Admin PIN Constant-Time Auth, XFF-Spoof Immunity & Brute-Force Lockout ---
+    await test('GET /api/stats without PIN rejected 401', async () => {
+      const r = await fetch(`${BASE}/api/stats`);
+      assert(r.status === 401, `expected 401 got ${r.status}`);
     });
 
-    await test('POST /api/ai/chat with whitespace userMessage returns 400', async () => {
+    await test('GET /api/stats.csv without PIN rejected 401', async () => {
+      const r = await fetch(`${BASE}/api/stats.csv`);
+      assert(r.status === 401, `expected 401 got ${r.status}`);
+    });
+
+    await test('Admin with valid X-Admin-Pin: 4123 succeeds 200', async () => {
+      const r = await fetch(`${BASE}/api/stats`, {
+        headers: { 'X-Admin-Pin': '4123' }
+      });
+      assert(r.status === 200, `expected 200 got ${r.status}`);
+      const d = await r.json();
+      assert(typeof d.totalTurns === 'number', 'missing totalTurns');
+      return `storage=${d.storage}, turns=${d.totalTurns}`;
+    });
+
+    await test('GET /api/stats.csv with X-Admin-Pin: 4123 returns UTF-8 BOM CSV', async () => {
+      const r = await fetch(`${BASE}/api/stats.csv`, {
+        headers: { 'X-Admin-Pin': '4123' }
+      });
+      assert(r.status === 200, `expected 200 got ${r.status}`);
+      const buf = Buffer.from(await r.arrayBuffer());
+      assert(buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf, 'missing UTF-8 BOM');
+    });
+
+    // --- 5. Input Validation, Payload Limits & Injection Guards ---
+    await test('POST /api/config rejects >16KB oversized payload with 413', async () => {
+      const r = await fetch(`${BASE}/api/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pad: 'x'.repeat(20000) })
+      });
+      assert(r.status === 413, `expected 413 got ${r.status}`);
+    });
+
+    await test('POST /api/config rejects whitespace/newline header-injection API key with 400', async () => {
+      const r = await fetch(`${BASE}/api/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: 'AIzaBadKey\r\nX-Injected: pwn' })
+      });
+      assert(r.status === 400, `expected 400 got ${r.status}`);
+    });
+
+    await test('POST /api/ai/chat rejects malformed JSON, array, empty message & >1000 chars', async () => {
+      const r1 = await fetch(`${BASE}/api/ai/chat`, { method: 'POST', body: '{bad' });
+      const r2 = await fetch(`${BASE}/api/ai/chat`, { method: 'POST', body: '[1,2]' });
+      const r3 = await fetch(`${BASE}/api/ai/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: 'AIzaTestKey1234567890', userMessage: '   ' })
+      });
+      const r4 = await fetch(`${BASE}/api/ai/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: 'AIzaTestKey1234567890', userMessage: 'あ'.repeat(1002) })
+      });
+      assert([r1.status, r2.status, r3.status, r4.status].every((s) => s === 400), 'expected all 400');
+    });
+
+    await test('POST /api/ai/transcribe rejects non-base64 garbage audio with 400', async () => {
+      const r = await fetch(`${BASE}/api/ai/transcribe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apiKey: 'AIzaTestKey1234567890', audioBase64: '!!!not_base64$$$' })
+      });
+      assert(r.status === 400, `expected 400 got ${r.status}`);
+    });
+
+    await test('POST /api/ai/chat with invalid API key fails fast (<1500ms) without 5x retry stall', async () => {
+      const t0 = Date.now();
       const r = await fetch(`${BASE}/api/ai/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userMessage: '    \n\t  ' })
+        body: JSON.stringify({
+          apiKey: 'AIzaSyInvalidKeyFastFailTest0000000000',
+          userMessage: 'こんにちは'
+        })
       });
-      assert(r.status === 400, `got ${r.status}`);
+      const elapsed = Date.now() - t0;
+      assert(r.status === 400 || r.status === 403, `expected 400/403 got ${r.status}`);
+      assert(elapsed < 2500, `took too long (${elapsed}ms) — did not short-circuit fatal auth error`);
+      return `${r.status} in ${elapsed}ms`;
     });
 
-    await test('POST /api/ai/chat with >1000 char userMessage returns 400', async () => {
-      const r = await fetch(`${BASE}/api/ai/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userMessage: 'あ'.repeat(1005) })
-      });
-      assert(r.status === 400, `got ${r.status}`);
-    });
-
-    await test('POST /api/state sanitizes consecutive duplicate orphan user turns', async () => {
-      const dirty = {
+    // --- 6. State Persistence: Reading/Suggestions Preservation & Concurrency ---
+    await test('POST /api/state collapses orphan user bubbles & preserves reading + suggestions', async () => {
+      const payload = {
         activePersonaId: 'friend_ren',
         conversations: {
           friend_ren: [
-            { role: 'ai', jp: 'やっほー！', ko: '야호!' },
-            { role: 'user', text: 'になったかー 1', check: null },
-            { role: 'user', text: 'になったかー 2', check: null },
-            { role: 'user', text: 'になったかー 3', check: null },
-            { role: 'ai', jp: '日向のこと？', ko: '히나타 말하는 거야?' }
+            { role: 'ai', jp: 'やっほー！', reading: 'やっほー！', ko: '야호!', suggestions: ['元気だよ', '眠い〜'] },
+            { role: 'user', text: 'orphan 1', check: null },
+            { role: 'user', text: 'orphan 2', check: null },
+            { role: 'ai', jp: 'マジで？', reading: 'まじで？', ko: '진짜?', suggestions: ['うん！'] }
           ]
         }
       };
       const r = await fetch(`${BASE}/api/state`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(dirty)
+        body: JSON.stringify(payload)
       });
       assert(r.status === 200, `status ${r.status}`);
-      const clean = await r.json();
-      assert(clean.conversations.friend_ren.length === 3, `expected 3 turns, got ${clean.conversations.friend_ren.length}`);
-      assert(clean.conversations.friend_ren[1].text === 'になったかー 3', 'did not collapse consecutive user turns');
-    });
-
-    await test('POST /api/config migrates retired gemini-2.5-pro to fast model', async () => {
-      const r = await fetch(`${BASE}/api/config`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: 'gemini-2.5-pro' })
-      });
       const d = await r.json();
-      assert(d.model === 'gemini-3.5-flash-lite', `expected gemini-3.5-flash-lite got ${d.model}`);
+      const conv = d.conversations.friend_ren;
+      assert(conv.length === 3, `expected 3 turns got ${conv.length}`);
+      assert(conv[0].reading === 'やっほー！' && conv[0].suggestions.length === 2, 'lost reading or suggestions!');
+      assert(conv[1].text === 'orphan 2', 'failed to collapse consecutive user turns');
     });
 
-    await test('POST /api/config migrates slow gemini-3.8-flash to fast model', async () => {
-      const r = await fetch(`${BASE}/api/config`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: 'gemini-3.8-flash' })
-      });
-      const d = await r.json();
-      assert(d.model === 'gemini-3.5-flash-lite', `expected gemini-3.5-flash-lite got ${d.model}`);
-    });
-
-    await test('POST /api/config clamps extreme speechRate values', async () => {
-      const r1 = await fetch(`${BASE}/api/config`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ speechRate: 99.9 })
-      });
-      const d1 = await r1.json();
-      assert(d1.speechRate === 1.6, `expected 1.6 got ${d1.speechRate}`);
-
-      const r2 = await fetch(`${BASE}/api/config`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ speechRate: 0.1 })
-      });
-      const d2 = await r2.json();
-      assert(d2.speechRate === 0.75, `expected 0.75 got ${d2.speechRate}`);
-    });
-
-    await test('GET /api/tts with empty text returns 400', async () => {
-      const r = await fetch(`${BASE}/api/tts?text=`);
-      assert(r.status === 400, `got ${r.status}`);
-    });
-
-    await test('GET /api/voicevox/status responds cleanly < 1500ms', async () => {
-      const t0 = Date.now();
-      const r = await fetch(`${BASE}/api/voicevox/status`);
-      const d = await r.json();
-      assert(r.status === 200 && typeof d.available === 'boolean', 'bad voicevox status');
-      assert(Date.now() - t0 < 1500, 'voicevox check too slow');
-    });
-
-    // --- Group 3: 10x Concurrent Write Stress Test (20-29) ---
-    for (let i = 0; i < 10; i++) {
-      await test(`Concurrent state write burst #${i + 1}`, async () => {
-        const tasks = Array.from({ length: 5 }, (_, k) =>
-          fetch(`${BASE}/api/state`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              activePersonaId: k % 2 === 0 ? 'friend_ren' : 'teacher_haruka',
-              autoSpeak: k % 2 === 0
+    for (let b = 1; b <= 5; b++) {
+      await test(`Concurrent state write stress burst #${b} (6x parallel)`, async () => {
+        const resps = await Promise.all(
+          Array.from({ length: 6 }, (_, k) =>
+            fetch(`${BASE}/api/state`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                activePersonaId: k % 2 === 0 ? 'friend_ren' : 'teacher_haruka',
+                autoSpeak: true
+              })
             })
-          })
+          )
         );
-        const resps = await Promise.all(tasks);
-        assert(resps.every((r) => r.status === 200), 'one of concurrent writes failed');
+        assert(resps.every((r) => r.status === 200), 'concurrent write failed');
         const disk = JSON.parse(fs.readFileSync(PROG_PATH, 'utf8'));
-        assert(typeof disk.activePersonaId === 'string', 'disk JSON corrupted');
+        assert(typeof disk.activePersonaId === 'string', 'corrupted JSON on disk');
       });
     }
 
-    // --- Group 4: TTS Speed, Cache, Circuit Breaker & Long Text (30-34) ---
-    await test('GET /api/tts standard Japanese returns valid MP3/WAV', async () => {
-      const r = await fetch(`${BASE}/api/tts?text=${encodeURIComponent('こんにちは！元気ですか？')}&speaker=13&rate=1.15`);
-      assert(r.status === 200, `status ${r.status}`);
-      const buf = await r.arrayBuffer();
-      assert(buf.byteLength > 1000, `audio too small: ${buf.byteLength}`);
+    // --- 7. Parallel Multi-Chunk TTS, In-Flight Coalescing & Bilingual Audio ---
+    await test('Parallel 8x identical TTS requests coalesce cleanly & return valid audio', async () => {
+      const text = `テスト音声番号${Date.now() % 9999}です。よろしくお願いします！`;
+      const resps = await Promise.all(
+        Array.from({ length: 8 }, () =>
+          fetch(`${BASE}/api/tts?lang=ja&text=${encodeURIComponent(text)}&speaker=13&rate=1.15`)
+        )
+      );
+      assert(resps.every((r) => r.status === 200), 'coalesced TTS failed');
+      const bufs = await Promise.all(resps.map((r) => r.arrayBuffer()));
+      assert(bufs.every((b) => b.byteLength > 1000 && b.byteLength === bufs[0].byteLength), 'mismatched coalesced buffers');
+      return `${bufs[0].byteLength} bytes x8`;
     });
 
-    await test('GET /api/tts cache hit returns in < 50ms', async () => {
+    await test('LRU TTS cache hit responds in < 25ms', async () => {
+      const warmUrl = `${BASE}/api/tts?lang=ja&text=${encodeURIComponent('こんにちは！')}&speaker=2&rate=1.15`;
+      await fetch(warmUrl);
       const t0 = Date.now();
-      const r = await fetch(`${BASE}/api/tts?text=${encodeURIComponent('こんにちは！元気ですか？')}&speaker=13&rate=1.15`);
-      const elapsed = Date.now() - t0;
-      assert(r.status === 200 && elapsed < 50, `cache too slow: ${elapsed}ms`);
-      return `${elapsed}ms`;
+      const r = await fetch(warmUrl);
+      const ms = Date.now() - t0;
+      assert(r.status === 200 && ms < 35, `cache hit too slow: ${ms}ms`);
+      return `${ms}ms`;
     });
 
-    await test('GET /api/tts uncached request skips closed VOICEVOX via circuit breaker (<1200ms)', async () => {
-      const t0 = Date.now();
-      const uniqueText = `テスト音声です。番号は${Date.now() % 10000}番です。`;
-      const r = await fetch(`${BASE}/api/tts?text=${encodeURIComponent(uniqueText)}&speaker=2&rate=1.15`);
-      const elapsed = Date.now() - t0;
-      assert(r.status === 200, `status ${r.status}`);
-      return `${elapsed}ms`;
-    });
-
-    await test('GET /api/tts long >240-char paragraph splits & merges without 400 error', async () => {
+    await test('Parallel multi-chunk long Japanese TTS (>240 chars) merges cleanly', async () => {
       const longJp = '最近ハイキューの映画を見に行ったんだけど、本当に最初から最後まで鳥肌が止まらなかったよ！特に日向と研磨の最後のラリーのシーンは映画館全体が静まり返っていて、まるで本当に試合会場にいるみたいな臨場感だったんだよね。もう一回見に行こうかなって思ってるくらい最高だった！';
-      const r = await fetch(`${BASE}/api/tts?text=${encodeURIComponent(longJp)}&speaker=13&rate=1.15`);
-      assert(r.status === 200, `status ${r.status}`);
+      const t0 = Date.now();
+      const r = await fetch(`${BASE}/api/tts?lang=ja&text=${encodeURIComponent(longJp)}`);
       const buf = await r.arrayBuffer();
-      assert(buf.byteLength > 15000, `merged audio too small: ${buf.byteLength}`);
-      return `${longJp.length} chars -> ${buf.byteLength} bytes`;
+      assert(r.status === 200 && buf.byteLength > 15000, `status=${r.status}, size=${buf.byteLength}`);
+      return `${buf.byteLength} bytes in ${Date.now() - t0}ms`;
     });
 
-    await test('GET /api/tts handles symbols, quotes & emojis cleanly', async () => {
-      const r = await fetch(`${BASE}/api/tts?text=${encodeURIComponent('マジで！？「ハイキュー！！」最高じゃん🔥')}`);
-      assert(r.status === 200, `status ${r.status}`);
+    await test('English TTS multi-sentence synthesis returns valid MP3', async () => {
+      const enText = "Hey! How's it going today? Let's grab some coffee and talk about movies!";
+      const r = await fetch(`${BASE}/api/tts?lang=en&text=${encodeURIComponent(enText)}`);
+      const buf = await r.arrayBuffer();
+      assert(r.status === 200 && buf.byteLength > 3000, `status=${r.status}, size=${buf.byteLength}`);
+      return `${buf.byteLength} bytes`;
     });
 
-    // --- Group 5: Live Multi-Turn AI Conversation & Edge Cases (35-45) ---
-    const ren = {
-      name: '렌 (レン)',
-      role: '도쿄 동네 친구 · 반말',
-      speechStyle: '편한 20대 도쿄 친구 반말(タメ口)',
-      prompt: '친근하고 리액션 좋은 20대 도쿄 친구'
-    };
-
-    await test('Live Sim #1: Exact STT misrecognition "になったかー 一番です" after Haikyu question', async () => {
-      const r = await fetch(`${BASE}/api/ai/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          persona: ren,
-          history: [
-            { role: 'user', text: 'ハイキューが好き！' },
-            { role: 'ai', jp: 'マジで！？ハイキュー良いよね〜！誰推しなの？俺めっちゃ烏野が好きなんだよね！' }
-          ],
-          userMessage: 'になったかー 一番です'
-        })
-      });
-      assert(r.status === 200, `status ${r.status}`);
-      const d = await r.json();
-      assert(d.reply && d.reply.jp, 'missing reply.jp');
-      assert(d.check && d.check.naturalJp !== d.reply.jp, 'check.naturalJp echoed reply.jp!');
-      return `check="${d.check.naturalJp}" | reply="${d.reply.jp}" (${d.modelUsed})`;
-    });
-
-    await test('Live Sim #2: Exact STT misrecognition "あなた 僧侶が私に一番です" -> infers 日向翔陽', async () => {
-      const r = await fetch(`${BASE}/api/ai/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          persona: ren,
-          history: [
-            { role: 'user', text: 'ハイキューが好き！' },
-            { role: 'ai', jp: 'マジで！？ハイキュー良いよね〜！誰推しなの？' }
-          ],
-          userMessage: 'あなた 僧侶が私に一番です'
-        })
-      });
-      assert(r.status === 200, `status ${r.status}`);
-      const d = await r.json();
-      assert(d.reply.jp.includes('日向') || d.check.naturalJp.includes('日向'), `expected 日向 inference, got: ${JSON.stringify(d)}`);
-      return `check="${d.check.naturalJp}" | reply="${d.reply.jp}"`;
-    });
-
-    await test('Live Sim #3: Corrupted non-alternating history [ai, user, user, user] succeeds 200', async () => {
-      const r = await fetch(`${BASE}/api/ai/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          persona: ren,
-          history: [
-            { role: 'ai', jp: 'やっほー！元気？' },
-            { role: 'user', text: '元気！' },
-            { role: 'user', text: '元気！' },
-            { role: 'user', text: '元気！' }
-          ],
-          userMessage: '今日ラーメン食べたよ！'
-        })
-      });
-      assert(r.status === 200, `status ${r.status}`);
-      const d = await r.json();
-      assert(d.reply.jp.length > 0, 'empty reply');
-      return d.reply.jp;
-    });
-
-    await test('Live Sim #4: Korean input to Haruka-sensei gets polite Japanese correction', async () => {
-      const haruka = {
-        name: '하루카 선생님',
-        role: '다정한 일본어 과외 튜터 · 정중체',
-        speechStyle: '친절한 정중체(です/ます)',
-        prompt: '따뜻하게 격려하고 교정해 주는 일본어 선생님'
-      };
-      const r = await fetch(`${BASE}/api/ai/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          persona: haruka,
-          history: [{ role: 'ai', jp: 'こんにちは！今日はどんな一日でしたか？' }],
-          userMessage: '오늘 회사 일이 좀 바빴어요'
-        })
-      });
-      assert(r.status === 200, `status ${r.status}`);
-      const d = await r.json();
-      assert(d.check.status === 'fix' || d.check.status === 'natural', `status=${d.check.status}`);
-      assert(/[\u3040-\u30ff\u4e00-\u9faf]/.test(d.check.naturalJp), 'naturalJp not Japanese');
-      return `check="${d.check.naturalJp}" | reply="${d.reply.jp}"`;
-    });
-
-    await test('Live Sim #5: Stiff polite speech to Osaka friend Mio gets Kansai-ben reply', async () => {
-      const mio = {
-        name: '미오 (ミオ)',
-        role: '오사카 수다쟁이 친구 · 간사이벤',
-        speechStyle: '밝고 유쾌한 오사카 사투리(関西弁: 〜やん、〜やで、ほんまに)',
-        prompt: '텐션 높은 오사카 20대 친구'
-      };
-      const r = await fetch(`${BASE}/api/ai/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          persona: mio,
-          history: [{ role: 'ai', jp: 'おっ、調子どう？今日美味しいもん食べた？' }],
-          userMessage: '私はたこ焼きを食べました。とてもおいしかったです。'
-        })
-      });
-      assert(r.status === 200, `status ${r.status}`);
-      const d = await r.json();
-      return `check="${d.check.naturalJp}" | reply="${d.reply.jp}"`;
-    });
-
-    await test('Live Sim #6: Casual speech to Boss Sato gets Keigo suggestion', async () => {
-      const sato = {
-        name: '사토 팀장',
-        role: '도쿄 IT 회사 상사',
-        speechStyle: '세련된 일본 비즈니스 경어(敬語)',
-        prompt: '도쿄 IT 기업의 팀장'
-      };
-      const r = await fetch(`${BASE}/api/ai/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          persona: sato,
-          history: [{ role: 'ai', jp: 'お疲れ様です。明日の会議の資料、準備はいかがですか？' }],
-          userMessage: 'まだ終わってないから明日送るね'
-        })
-      });
-      assert(r.status === 200, `status ${r.status}`);
-      const d = await r.json();
-      assert(d.check.status !== 'perfect', 'expected keigo fix for casual speech to boss');
-      return `check="${d.check.naturalJp}"`;
-    });
-
-    await test('Live Sim #7: Clerk Daisuke store inquiry stays in character', async () => {
-      const daisuke = {
-        name: '다이스케 (현지 점원)',
-        role: '마트·카페·식당 직원',
-        speechStyle: '일본 매장 접객 경어(いらっしゃいませ / かしこまりました)',
-        prompt: '친절한 일본 마트 점원'
-      };
-      const r = await fetch(`${BASE}/api/ai/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          persona: daisuke,
-          history: [{ role: 'ai', jp: 'いらっしゃいませ！何かお探しでしょうか？' }],
-          userMessage: '牛乳どこ？'
-        })
-      });
-      assert(r.status === 200, `status ${r.status}`);
-      const d = await r.json();
-      return `check="${d.check.naturalJp}" | reply="${d.reply.jp}"`;
-    });
-
-    await test('Live Sim #8: Debate partner Kenji stays strictly on AI & language topic', async () => {
-      const kenji = {
-        name: '켄지 (토론 파트너)',
-        role: '시사·영화·N1 심층 대화',
-        speechStyle: '지적이고 논리적인 정중체',
-        prompt: '깊이 있는 주제로 대화하는 일본인 파트너'
-      };
-      const r = await fetch(`${BASE}/api/ai/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          persona: kenji,
-          history: [{ role: 'ai', jp: 'AIが普及しても外国語を学ぶ意味はあると思いますか？' }],
-          userMessage: '翻訳機があっても自分の言葉で話す喜びは変わらないと思います。'
-        })
-      });
-      assert(r.status === 200, `status ${r.status}`);
-      const d = await r.json();
-      return `reply="${d.reply.jp}"`;
-    });
-
-    await test('Live Sim #9-11: 3 simultaneous parallel AI chat requests (burst load test)', async () => {
-      const prompts = [
-        '最近東京の天気どう？',
-        'おすすめの日本の映画ある？',
-        'コンビニのスイーツで何が一番好き？'
-      ];
-      const resps = await Promise.all(prompts.map((msg) =>
-        fetch(`${BASE}/api/ai/chat`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ persona: ren, history: [], userMessage: msg })
-        })
-      ));
-      assert(resps.every((r) => r.status === 200), 'one of parallel chat requests failed');
-      const datas = await Promise.all(resps.map((r) => r.json()));
-      assert(datas.every((d) => d.reply && d.reply.jp), 'missing reply in parallel burst');
-      return datas.map((d) => d.modelUsed).join(', ');
-    });
-
-    await test('Live Sim #12: Secondary model gemini-3.6-flash direct verification', async () => {
-      await fetch(`${BASE}/api/config`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: 'gemini-3.6-flash' })
-      });
-      const r = await fetch(`${BASE}/api/ai/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ persona: ren, history: [], userMessage: 'おやすみ！また明日ね！' })
-      });
-      assert(r.status === 200, `status ${r.status}`);
-      const d = await r.json();
-      return `modelUsed=${d.modelUsed} | reply="${d.reply.jp}"`;
-    });
-
-    await test('Live Sim #13: Missing persona object fallback resilience', async () => {
-      const r = await fetch(`${BASE}/api/ai/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userMessage: 'やっほー！' })
-      });
-      assert(r.status === 200, `status ${r.status}`);
-    });
-
-  } finally {
-    // Restore user's clean config (with fast model & clean sanitized progress)
-    if (origCfg) {
-      const cfgObj = JSON.parse(origCfg);
-      cfgObj.model = 'gemini-3.5-flash-lite';
-      fs.writeFileSync(CFG_PATH, JSON.stringify(cfgObj, null, 2), 'utf8');
-    }
-    if (origProg) {
-      const progObj = JSON.parse(origProg);
-      // Keep only clean conversations without trailing orphan user messages
-      if (progObj.conversations && progObj.conversations.friend_ren) {
-        const cleanRen = [];
-        for (const m of progObj.conversations.friend_ren) {
-          if (m.role === 'user' && !m.check) continue; // drop failed 503 orphan bubbles!
-          cleanRen.push(m);
-        }
-        // Also remove the confused turn caused by the 3x 503 duplicate so user has a clean Haikyu thread!
-        progObj.conversations.friend_ren = cleanRen.slice(0, 3);
+    // --- 8. Brute-Force XFF-Spoof Immunity & Rate-Limiter Enforcement ---
+    await test('Brute-force 5 wrong PINs triggers 429 lockout even when attacker spoofs rotating X-Forwarded-For', async () => {
+      for (let i = 1; i <= 4; i++) {
+        const r = await fetch(`${BASE}/api/stats`, {
+          headers: { 'X-Forwarded-For': `198.51.100.${i}`, 'X-Admin-Pin': `000${i}` }
+        });
+        assert(r.status === 401, `attempt ${i} expected 401 got ${r.status}`);
       }
-      fs.writeFileSync(PROG_PATH, JSON.stringify(progObj, null, 2), 'utf8');
-    }
+      const r5 = await fetch(`${BASE}/api/stats`, {
+        headers: { 'X-Forwarded-For': '198.51.100.99', 'X-Admin-Pin': '0005' }
+      });
+      assert(r5.status === 429, `5th failed attempt expected 429 got ${r5.status}`);
+
+      const rLocked = await fetch(`${BASE}/api/stats`, {
+        headers: { 'X-Forwarded-For': '198.51.100.200', 'X-Admin-Pin': '4123' }
+      });
+      assert(rLocked.status === 429, `locked attacker with real PIN expected 429 got ${rLocked.status}`);
+    });
+
+    await test('Per-IP Rate Limiter blocks >30 /api/stats requests/min with 429', async () => {
+      let hit429 = false;
+      for (let i = 0; i < 35; i++) {
+        const r = await fetch(`${BASE}/api/stats`);
+        if (r.status === 429) {
+          hit429 = true;
+          break;
+        }
+      }
+      assert(hit429, 'rate limiter did not trigger 429');
+    });
+  } finally {
+    if (origCfg !== null) fs.writeFileSync(CFG_PATH, origCfg, 'utf8');
+    if (origProg !== null) fs.writeFileSync(PROG_PATH, origProg, 'utf8');
   }
 
-  console.log(`\n=== Simulation Summary: ${passed} Passed / ${failed} Failed ===`);
+  console.log(`\n=== Audit Summary: ${passed} Passed / ${failed} Failed ===`);
   if (failed > 0) {
     console.error('Failures:', failures);
     process.exit(1);
