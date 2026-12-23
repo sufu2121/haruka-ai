@@ -86,6 +86,55 @@
       </div>
 
       <div class="drawer-body">
+        <div class="streak-card" id="streakCard">
+          <div class="streak-ring-wrap">
+            <svg class="streak-ring" viewBox="0 0 40 40" aria-hidden="true">
+              <circle class="streak-track" cx="20" cy="20" r="16"></circle>
+              <circle class="streak-fill" id="streakRingFill" cx="20" cy="20" r="16"></circle>
+            </svg>
+            <span class="streak-fire">🔥</span>
+          </div>
+          <div class="streak-info">
+            <div class="streak-main" id="streakMain">0일 연속 학습</div>
+            <div class="streak-sub" id="streakSub">오늘 0 / 10턴 · 이번 주 0분</div>
+          </div>
+        </div>
+
+        <div class="quota-card" id="quotaCard">
+          <div class="quota-head">
+            <span class="quota-title">API 사용량 한도</span>
+            <span class="quota-pill">FREE</span>
+          </div>
+
+          <div class="quota-block">
+            <div class="quota-row">
+              <span>오늘 사용량</span>
+              <strong id="quotaDayPct">0.000% 사용됨</strong>
+            </div>
+            <div class="quota-track"><div class="quota-bar" id="quotaDayBar"></div></div>
+            <div class="quota-sub" id="quotaDaySub">100.000% 남음 · 자정 초기화</div>
+          </div>
+
+          <div class="quota-block">
+            <div class="quota-row">
+              <span>월간 한도</span>
+              <strong id="quotaMonthPct">0.000% 사용됨</strong>
+            </div>
+            <div class="quota-track"><div class="quota-bar month" id="quotaMonthBar"></div></div>
+            <div class="quota-sub" id="quotaMonthSub">100.000% 남음 · 다음 달 1일 초기화</div>
+          </div>
+        </div>
+
+        <button class="mode-item" id="btnOpenPhrases" type="button">
+          <span class="mode-icon">⭐</span>
+          <span class="mode-text">
+            <strong>내 표현장 <span class="phrase-count-badge" id="phraseCountBadge">0</span></strong>
+            <small>별표(☆)로 저장한 예문·표현을 모아 복습해요</small>
+          </span>
+        </button>
+
+        <hr class="drawer-divider" />
+
         <button class="mode-item active" data-mode-action="free" type="button">
           <span class="mode-icon">💬</span>
           <span class="mode-text">
@@ -110,7 +159,7 @@
               <button class="grade-chip" data-grade="AL" type="button">AL</button>
             </div>
             <button class="mode-sub-btn" data-mode-action="opic_random" type="button">
-              🎲 OPIc 기출 랜덤 출제 (1,000개)
+              🎲 OPIc 기출 랜덤 출제
             </button>
           </div>
         </div>
@@ -118,7 +167,7 @@
         <button class="mode-item" data-mode-action="crisis" type="button">
           <span class="mode-icon">⚡</span>
           <span class="mode-text">
-            <strong>돌발상황 모드 (1,000개)</strong>
+            <strong>돌발상황 모드</strong>
             <small>32종 실제 돌발상황에 일본어·영어로 대처해요</small>
           </span>
         </button>
@@ -127,7 +176,7 @@
           <button class="mode-item" data-mode-action="tmi" type="button">
             <span class="mode-icon">🌍</span>
             <span class="mode-text">
-              <strong>세계 문화 TMI 모드 (500개)</strong>
+              <strong>세계 문화 TMI 모드</strong>
               <small>나라별 신기한 현지 문화 TMI로 재밌게 수다 떨어요</small>
             </span>
           </button>
@@ -176,6 +225,26 @@
     </div>
   </div>
 
+  <!-- Saved Phrases Modal (내 표현장) -->
+  <div id="phrasesModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="내 표현장">
+    <div class="modal-card phrases-card">
+      <div class="modal-head">
+        <h2>⭐ 내 표현장</h2>
+        <button id="btnClosePhrases" class="close-btn" type="button" aria-label="닫기">✕</button>
+      </div>
+      <div class="phrases-filter" id="phrasesFilter" role="group" aria-label="언어 필터">
+        <button class="grade-chip active" data-plang="ALL" type="button">전체</button>
+        <button class="grade-chip" data-plang="ja" type="button">🇯🇵 일본어</button>
+        <button class="grade-chip" data-plang="en" type="button">🇺🇸 영어</button>
+      </div>
+      <div class="modal-body phrases-list" id="phrasesList"></div>
+      <div class="modal-foot phrases-foot">
+        <button id="btnExportPhrases" class="quiet-btn" type="button">📥 CSV 내보내기</button>
+        <button id="btnDonePhrases" class="primary-btn" type="button">닫기</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Clean Apple Settings Sheet -->
   <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
@@ -185,6 +254,7 @@
       </div>
       <div class="modal-body">
         <div class="siwol-brand">SIWOL</div>
+
         <div class="field">
           <div class="field-label-row">
             <label for="inputApiKey">Gemini API 키</label>
@@ -196,15 +266,7 @@
           <small>내 브라우저에만 저장되며, 서버 혼잡 시 4개 고속 모델로 자동 우회합니다.</small>
         </div>
 
-        <div class="field">
-          <label for="selectModel">우선 사용 모델</label>
-          <select id="selectModel">
-            <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite (추천 · 초고속 0.5초)</option>
-            <option value="gemini-3.6-flash">Gemini 3.6 Flash (고성능 · 2초)</option>
-            <option value="gemini-3.5-flash">Gemini 3.5 Flash (균형 · 2.4초)</option>
-            <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite (경량 · 1초)</option>
-          </select>
-        </div>
+        <hr class="settings-divider" />
 
         <div class="field">
           <label for="selectLevel">대화 난이도 (일본어 · 영어 공통)</label>
@@ -220,42 +282,78 @@
           <input id="rangeSpeed" type="range" min="0.8" max="1.6" step="0.05" value="1.15" />
         </div>
 
-        <label class="switch-row">
-          <span>AI 대답 자동으로 읽어주기</span>
-          <input type="checkbox" id="toggleAutoSpeak" checked />
-        </label>
+        <hr class="settings-divider" />
 
-        <label class="switch-row">
-          <span>말하기 끝나면 바로 전송</span>
-          <input type="checkbox" id="toggleVoiceAutoSend" checked />
-        </label>
-
-        <label class="switch-row">
-          <span>AI 정밀 음성인식 (느림 · 억양 보정용)</span>
-          <input type="checkbox" id="toggleAiVoice" />
-        </label>
-
-        <label class="switch-row">
-          <span>히라가나 · 발음 읽기 함께 보기</span>
-          <input type="checkbox" id="toggleReading" checked />
-        </label>
-
-        <label class="switch-row">
-          <span>대화 주제 추천 칩 작게 보기</span>
-          <input type="checkbox" id="toggleTopicChips" checked />
-        </label>
-
-        <label class="switch-row">
-          <span>한국어 해석 함께 보기</span>
-          <input type="checkbox" id="toggleMeaning" checked />
-        </label>
-
-        <div id="voicevoxSection">
+        <div class="settings-switch-group">
           <label class="switch-row">
-            <span>VOICEVOX 로컬 음성 우선 사용</span>
-            <input type="checkbox" id="toggleVoicevox" checked />
+            <span>AI 대답 자동으로 읽어주기</span>
+            <input type="checkbox" class="ios-switch" id="toggleAutoSpeak" checked />
           </label>
-          <div id="vvStatus" class="vv-note"></div>
+
+          <label class="switch-row">
+            <span>블라인드 리스닝 모드 (탭해서 글자 보기)</span>
+            <input type="checkbox" class="ios-switch" id="toggleBlindListening" />
+          </label>
+
+          <label class="switch-row">
+            <span>핸즈프리 연속 대화 모드 (통화처럼 자동)</span>
+            <input type="checkbox" class="ios-switch" id="toggleHandsFree" />
+          </label>
+
+          <div id="handsFreeDelayRow" class="silence-delay-row hidden">
+            <span class="silence-label">침묵 후 자동 전송 시간</span>
+            <div class="silence-chips" id="silenceSecChips" role="group" aria-label="침묵 감지 시간">
+              <button class="silence-chip" data-sec="2" type="button">2초</button>
+              <button class="silence-chip active" data-sec="3" type="button">3초</button>
+              <button class="silence-chip" data-sec="4" type="button">4초</button>
+              <button class="silence-chip" data-sec="5" type="button">5초</button>
+            </div>
+          </div>
+
+          <label class="switch-row">
+            <span>말하기 끝나면 바로 전송</span>
+            <input type="checkbox" class="ios-switch" id="toggleVoiceAutoSend" checked />
+          </label>
+
+          <label class="switch-row">
+            <span>AI 정밀 음성인식 (느림 · 억양 보정용)</span>
+            <input type="checkbox" class="ios-switch" id="toggleAiVoice" />
+          </label>
+
+          <label class="switch-row">
+            <span>히라가나 · 발음 읽기 함께 보기</span>
+            <input type="checkbox" class="ios-switch" id="toggleReading" checked />
+          </label>
+
+          <label class="switch-row">
+            <span>대화 주제 추천 칩 작게 보기</span>
+            <input type="checkbox" class="ios-switch" id="toggleTopicChips" checked />
+          </label>
+
+          <label class="switch-row">
+            <span>한국어 해석 함께 보기</span>
+            <input type="checkbox" class="ios-switch" id="toggleMeaning" checked />
+          </label>
+
+          <div id="voicevoxSection">
+            <label class="switch-row">
+              <span>VOICEVOX 로컬 음성 우선 사용</span>
+              <input type="checkbox" class="ios-switch" id="toggleVoicevox" checked />
+            </label>
+            <div id="vvStatus" class="vv-note"></div>
+          </div>
+        </div>
+
+        <hr class="settings-divider" />
+
+        <div class="field">
+          <label for="selectModel">우선 사용 모델</label>
+          <select id="selectModel">
+            <option value="gemini-3.5-flash-lite">Gemini 3.5 Flash Lite (추천 · 초고속 0.5초)</option>
+            <option value="gemini-3.6-flash">Gemini 3.6 Flash (고성능 · 2초)</option>
+            <option value="gemini-3.5-flash">Gemini 3.5 Flash (균형 · 2.4초)</option>
+            <option value="gemini-3.1-flash-lite">Gemini 3.1 Flash Lite (경량 · 1초)</option>
+          </select>
         </div>
 
         <div class="settings-footer-link">

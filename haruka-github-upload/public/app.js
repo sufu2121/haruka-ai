@@ -14,6 +14,11 @@
   const LS_SEEN_OPIC_KEY = 'haruka_seen_opic_v1';
   const LS_SEEN_CRISIS_KEY = 'haruka_seen_crisis_v1';
   const LS_SEEN_TMI_KEY = 'haruka_seen_tmi_v1';
+  const LS_SAVED_PHRASES_KEY = 'haruka_saved_phrases_v1';
+  const LS_STREAK_KEY = 'haruka_streak_v1';
+  const LS_USAGE_KEY = 'haruka_usage_v1';
+  const DAILY_API_QUOTA_REQ = 1000;
+  const MONTHLY_API_QUOTA_REQ = 30000;
 
   const TMI_FLAG = { jp: '🇯🇵', us: '🇺🇸', eu: '🇪🇺', au: '🇦🇺', cn: '🇨🇳' };
 
@@ -27,7 +32,7 @@
     edgePitchByLang: { ja: 4, en: 0 },
     edgePitch: 4,
     name: '세계 문화 TMI',
-    role: '나라별 현지 문화 수다 · 500개',
+    role: '나라별 현지 문화 수다',
     defaultOpening: {
       jp: '日本のコンビニのコピー機って、書類印刷だけじゃなくてライブチケット発券や住民票まで取れるんだよ！すごくない？',
       ko: '일본 편의점 복사기는 인쇄뿐 아니라 콘서트 티켓 발권이나 주민등록등본 발급까지 된대! 대단하지 않아?',
@@ -68,7 +73,7 @@
     edgePitchByLang: { ja: 3, en: 0 },
     edgePitch: 3,
     name: '돌발상황 롤플레이',
-    role: '실전 위기 대처 · 1,000개 상황',
+    role: '실전 위기 대처 롤플레이',
     defaultOpening: {
       jp: 'あっ、すみません！水をこぼしてしまいました。',
       ko: '어머 죄송합니다! 물을 쏟아 버렸어요.',
@@ -321,6 +326,9 @@
     showReading: true,
     showTopicChips: true,
     showMeaning: true,
+    blindListening: false,
+    handsFree: false,
+    handsFreeSilenceSec: 3,
     conversations: {}
   };
 
@@ -356,6 +364,346 @@
   let sendingPersonaId = null;
   let chatAbortController = null;
   let isImeComposing = false;
+
+  let savedPhrases = [];
+  let phrasesFilterLang = 'ALL';
+  const revealedMsgKeys = new Set();
+  let handsFreeSilenceTimer = null;
+  let handsFreeNextMicTimer = null;
+  let pendingSilenceSec = 3;
+
+  // Per-visit session telemetry (for research-grade analytics & weekly study time)
+  const SESSION_ID = `s_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const sessionStartedAt = Date.now();
+  let sessionTurnCount = 0;
+
+  function detectDeviceType() {
+    return (window.matchMedia && window.matchMedia('(max-width: 768px)').matches) || /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent || '')
+      ? 'mobile'
+      : 'desktop';
+  }
+
+  function getLocalMonthKey() {
+    return getLocalDateKey(0).slice(0, 7);
+  }
+
+  function getCurrentWeekDateKeys() {
+    const now = new Date();
+    const dayOfWeek = now.getDay(); // 0=Sun, 1=Mon...
+    const diffToMon = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
+    const keys = new Set();
+    for (let i = 0; i < 7; i++) {
+      keys.add(getLocalDateKey(diffToMon + i));
+    }
+    return keys;
+  }
+
+  function loadUsageData() {
+    const raw = readLocalJson(LS_USAGE_KEY);
+    const today = getLocalDateKey(0);
+    const month = getLocalMonthKey();
+    const base = {
+      dayKey: String(raw?.dayKey || today),
+      dayCalls: Number(raw?.dayCalls) || 0,
+      dayTokens: Number(raw?.dayTokens) || 0,
+      monthKey: String(raw?.monthKey || month),
+      monthCalls: Number(raw?.monthCalls) || 0,
+      monthTokens: Number(raw?.monthTokens) || 0,
+      studySecByDay: (raw?.studySecByDay && typeof raw.studySecByDay === 'object') ? { ...raw.studySecByDay } : {}
+    };
+    if (base.dayKey !== today) {
+      base.dayKey = today;
+      base.dayCalls = 0;
+      base.dayTokens = 0;
+    }
+    if (base.monthKey !== month) {
+      base.monthKey = month;
+      base.monthCalls = 0;
+      base.monthTokens = 0;
+    }
+    // Keep only last 14 days of study seconds
+    const keepKeys = new Set();
+    for (let i = 0; i < 14; i++) keepKeys.add(getLocalDateKey(-i));
+    for (const k of Object.keys(base.studySecByDay)) {
+      if (!keepKeys.has(k)) delete base.studySecByDay[k];
+    }
+    return base;
+  }
+
+  function recordApiUsage(tokenUsage) {
+    const u = loadUsageData();
+    const addTokens = Number(tokenUsage?.totalTokens) || 0;
+    u.dayCalls += 1;
+    u.monthCalls += 1;
+    u.dayTokens += addTokens;
+    u.monthTokens += addTokens;
+    writeLocalJson(LS_USAGE_KEY, u);
+    renderQuotaWidget();
+  }
+
+  function tickStudyTime(addSec = 10) {
+    if (document.visibilityState !== 'visible') return;
+    const u = loadUsageData();
+    const today = getLocalDateKey(0);
+    u.studySecByDay[today] = (Number(u.studySecByDay[today]) || 0) + addSec;
+    writeLocalJson(LS_USAGE_KEY, u);
+    if (!$('#modeDrawer').classList.contains('hidden')) {
+      renderStreakWidget();
+    }
+  }
+
+  function formatStudyDuration(totalSec) {
+    const mins = Math.floor((Number(totalSec) || 0) / 60);
+    if (mins < 1) return totalSec > 0 ? '1분 미만' : '0분';
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return h > 0 ? `${h}시간 ${m}분` : `${m}분`;
+  }
+
+  function getWeeklyStudySeconds() {
+    const u = loadUsageData();
+    const weekKeys = getCurrentWeekDateKeys();
+    let total = 0;
+    for (const k of weekKeys) {
+      total += Number(u.studySecByDay[k]) || 0;
+    }
+    return total;
+  }
+
+  function renderQuotaWidget() {
+    const u = loadUsageData();
+    const dayPct = Math.min(100, (u.dayCalls / DAILY_API_QUOTA_REQ) * 100);
+    const dayRem = Math.max(0, 100 - dayPct);
+    const monthPct = Math.min(100, (u.monthCalls / MONTHLY_API_QUOTA_REQ) * 100);
+    const monthRem = Math.max(0, 100 - monthPct);
+
+    const dPctEl = $('#quotaDayPct');
+    const dBarEl = $('#quotaDayBar');
+    const dSubEl = $('#quotaDaySub');
+    const mPctEl = $('#quotaMonthPct');
+    const mBarEl = $('#quotaMonthBar');
+    const mSubEl = $('#quotaMonthSub');
+
+    if (dPctEl) dPctEl.textContent = `${dayPct.toFixed(3)}% 사용됨`;
+    if (dBarEl) dBarEl.style.width = `${dayPct.toFixed(3)}%`;
+    if (dSubEl) dSubEl.textContent = `${dayRem.toFixed(3)}% 남음 · 자정 초기화 (${u.dayCalls} / ${DAILY_API_QUOTA_REQ.toLocaleString()}회)`;
+
+    if (mPctEl) mPctEl.textContent = `${monthPct.toFixed(3)}% 사용됨`;
+    if (mBarEl) mBarEl.style.width = `${monthPct.toFixed(3)}%`;
+    if (mSubEl) mSubEl.textContent = `${monthRem.toFixed(3)}% 남음 · 월 누적 ${u.monthCalls.toLocaleString()}회 (${u.monthTokens.toLocaleString()}토큰)`;
+  }
+
+  // ---------- Mini Streak & Saved Phrases (Local Zero-Cost Learning Tools) ----------
+  function getLocalDateKey(offsetDays = 0) {
+    const d = new Date();
+    d.setDate(d.getDate() + offsetDays);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+
+  function loadStreakData() {
+    const raw = readLocalJson(LS_STREAK_KEY);
+    const today = getLocalDateKey(0);
+    const yesterday = getLocalDateKey(-1);
+    const base = {
+      currentStreak: Number(raw?.currentStreak) || 0,
+      bestStreak: Number(raw?.bestStreak) || 0,
+      lastActiveDate: String(raw?.lastActiveDate || ''),
+      todayDate: String(raw?.todayDate || ''),
+      todayTurns: Number(raw?.todayTurns) || 0
+    };
+    if (base.todayDate !== today) {
+      base.todayDate = today;
+      base.todayTurns = 0;
+    }
+    if (base.lastActiveDate && base.lastActiveDate !== today && base.lastActiveDate !== yesterday) {
+      base.currentStreak = 0;
+    }
+    return base;
+  }
+
+  function recordTurnForStreak() {
+    const today = getLocalDateKey(0);
+    const yesterday = getLocalDateKey(-1);
+    const st = loadStreakData();
+    if (st.lastActiveDate !== today) {
+      st.currentStreak = st.lastActiveDate === yesterday ? st.currentStreak + 1 : 1;
+      st.lastActiveDate = today;
+    }
+    st.todayDate = today;
+    st.todayTurns += 1;
+    st.bestStreak = Math.max(st.bestStreak, st.currentStreak);
+    writeLocalJson(LS_STREAK_KEY, st);
+    renderStreakWidget();
+  }
+
+  function renderStreakWidget() {
+    const st = loadStreakData();
+    const goal = 10;
+    const pct = Math.min(1, st.todayTurns / goal);
+    const mainEl = $('#streakMain');
+    const subEl = $('#streakSub');
+    const ringEl = $('#streakRingFill');
+    const weekTimeStr = formatStudyDuration(getWeeklyStudySeconds());
+    if (mainEl) mainEl.textContent = `${st.currentStreak}일 연속 · 이번 주 ${weekTimeStr}`;
+    if (subEl) subEl.textContent = `오늘 ${st.todayTurns} / ${goal}턴 · 최고 ${st.bestStreak}일`;
+    if (ringEl) {
+      const circ = 100.53;
+      ringEl.style.strokeDashoffset = String((circ * (1 - pct)).toFixed(2));
+    }
+  }
+
+  function normalizePhraseKey(text) {
+    return String(text || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  }
+
+  function loadSavedPhrases() {
+    const raw = readLocalJson(LS_SAVED_PHRASES_KEY);
+    savedPhrases = Array.isArray(raw) ? raw.filter((x) => x && x.text) : [];
+    updatePhraseCountBadge();
+  }
+
+  function updatePhraseCountBadge() {
+    const el = $('#phraseCountBadge');
+    if (el) el.textContent = String(savedPhrases.length);
+  }
+
+  function isPhraseSaved(text) {
+    const key = normalizePhraseKey(text);
+    if (!key) return false;
+    return savedPhrases.some((p) => normalizePhraseKey(p.text) === key);
+  }
+
+  function toggleSavedPhrase(item) {
+    const cleanText = String(item?.text || '').trim();
+    if (!cleanText) return;
+    const key = normalizePhraseKey(cleanText);
+    const idx = savedPhrases.findIndex((p) => normalizePhraseKey(p.text) === key);
+    if (idx !== -1) {
+      savedPhrases.splice(idx, 1);
+      writeLocalJson(LS_SAVED_PHRASES_KEY, savedPhrases);
+      updatePhraseCountBadge();
+      renderMessages();
+      if (!$('#phrasesModal').classList.contains('hidden')) renderPhrasesList();
+      showToast('내 표현장에서 삭제했어요');
+      return;
+    }
+    savedPhrases.unshift({
+      id: `ph_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      text: cleanText,
+      ipa: String(item.ipa || '').trim(),
+      reading: String(item.reading || '').trim(),
+      ko: String(item.ko || '').trim(),
+      lang: item.lang === 'en' ? 'en' : 'ja',
+      personaName: String(item.personaName || '').trim(),
+      savedAt: getLocalDateKey(0)
+    });
+    if (savedPhrases.length > 500) savedPhrases = savedPhrases.slice(0, 500);
+    writeLocalJson(LS_SAVED_PHRASES_KEY, savedPhrases);
+    updatePhraseCountBadge();
+    renderMessages();
+    showToast('⭐ 내 표현장에 저장했어요');
+  }
+
+  function renderPhrasesList() {
+    const listEl = $('#phrasesList');
+    if (!listEl) return;
+    document.querySelectorAll('#phrasesFilter .grade-chip').forEach((b) => {
+      b.classList.toggle('active', b.dataset.plang === phrasesFilterLang);
+    });
+    const filtered = phrasesFilterLang === 'ALL'
+      ? savedPhrases
+      : savedPhrases.filter((p) => p.lang === phrasesFilterLang);
+
+    const exportBtn = $('#btnExportPhrases');
+    if (exportBtn) exportBtn.disabled = savedPhrases.length === 0;
+
+    if (!filtered.length) {
+      listEl.innerHTML = `<div class="phrase-empty">아직 저장된 표현이 없어요.<br/>대화 중 마음에 드는 문장이나 교정 예문 옆의 <strong>☆</strong> 버튼을 눌러 저장해 보세요!</div>`;
+      return;
+    }
+
+    listEl.innerHTML = filtered.map((p) => `
+      <div class="phrase-item">
+        <div class="phrase-item-head">
+          <span class="phrase-meta">${p.lang === 'en' ? '🇺🇸 영어' : '🇯🇵 일본어'}${p.personaName ? ` · ${escapeHtml(p.personaName)}` : ''} · ${escapeHtml(p.savedAt || '')}</span>
+          <div class="phrase-actions">
+            <button class="quiet-btn btn-speak-phrase" data-text="${escapeHtml(p.text)}" data-lang="${p.lang}" type="button">🔊 듣기</button>
+            <button class="quiet-btn btn-del-phrase" data-id="${escapeHtml(p.id)}" type="button" title="삭제">✕</button>
+          </div>
+        </div>
+        <div class="phrase-text">${escapeHtml(p.text)}</div>
+        ${p.ipa ? `<div class="phrase-ipa">${escapeHtml(p.ipa)}</div>` : ''}
+        ${p.reading ? `<div class="phrase-reading">${escapeHtml(p.reading)}</div>` : ''}
+        ${p.ko ? `<div class="phrase-ko">${escapeHtml(p.ko)}</div>` : ''}
+      </div>
+    `).join('');
+  }
+
+  function openPhrasesModal() {
+    clearHandsFreeTimers();
+    closeDrawer();
+    renderPhrasesList();
+    $('#phrasesModal').classList.remove('hidden');
+  }
+
+  function closePhrasesModal() {
+    $('#phrasesModal').classList.add('hidden');
+  }
+
+  function exportPhrasesCsv() {
+    if (!savedPhrases.length) return;
+    const esc = (v) => {
+      let s = String(v || '');
+      if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+      return `"${s.replace(/"/g, '""')}"`;
+    };
+    const header = 'Phrase,IPA,Reading,Meaning,Language,Source,SavedDate';
+    const rows = savedPhrases.map((p) =>
+      [p.text, p.ipa, p.reading, p.ko, p.lang, p.personaName, p.savedAt].map(esc).join(',')
+    );
+    const csv = '\uFEFF' + [header, ...rows].join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'haruka-saved-phrases.csv';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast('📥 내 표현장을 CSV로 내보냈어요');
+  }
+
+  function clearHandsFreeTimers() {
+    clearTimeout(handsFreeSilenceTimer);
+    handsFreeSilenceTimer = null;
+    clearTimeout(handsFreeNextMicTimer);
+    handsFreeNextMicTimer = null;
+  }
+
+  function canHandsFreeAutoListen(expectedConvKey) {
+    if (!state.handsFree) return false;
+    if (expectedConvKey && getActiveConversationKey() !== expectedConvKey) return false;
+    if (userWantsRecording || sendingPersonaId || isTranscribing) return false;
+    const modals = ['#settingsModal', '#modeDrawer', '#profileModal', '#phrasesModal'];
+    return modals.every((sel) => {
+      const el = $(sel);
+      return !el || el.classList.contains('hidden');
+    });
+  }
+
+  function scheduleHandsFreeMic(expectedConvKey, delayMs = 380) {
+    clearTimeout(handsFreeNextMicTimer);
+    handsFreeNextMicTimer = setTimeout(() => {
+      handsFreeNextMicTimer = null;
+      if (canHandsFreeAutoListen(expectedConvKey)) {
+        startMic({ fromHandsFree: true });
+      }
+    }, delayMs);
+  }
 
   const $ = (sel) => document.querySelector(sel);
 
@@ -524,14 +872,23 @@
     fetch(url).catch(() => {});
   }
 
-  async function speak(text, personaOverride = null, langOverride = null) {
+  async function speak(text, personaOverride = null, langOverride = null, onComplete = null) {
     const clean = String(text || '').trim();
-    if (!clean) return;
+    if (!clean) {
+      if (typeof onComplete === 'function') onComplete();
+      return;
+    }
     stopAudio();
     const mySeq = speakSeq;
     const { url: ttsUrl, rate, targetLang } = buildTtsUrl(clean, personaOverride, langOverride);
     const controller = new AbortController();
     ttsAbortController = controller;
+    let doneCalled = false;
+    const notifyDone = () => {
+      if (doneCalled || mySeq !== speakSeq) return;
+      doneCalled = true;
+      if (typeof onComplete === 'function') onComplete();
+    };
 
     try {
       const resp = await fetch(ttsUrl, { signal: controller.signal });
@@ -554,8 +911,14 @@
         }
         if (currentAudio === audio) currentAudio = null;
       };
-      audio.onended = cleanup;
-      audio.onerror = cleanup;
+      audio.onended = () => {
+        cleanup();
+        notifyDone();
+      };
+      audio.onerror = () => {
+        cleanup();
+        notifyDone();
+      };
       await audio.play();
     } catch (err) {
       if (err && err.name === 'AbortError') return;
@@ -565,9 +928,13 @@
           const u = new SpeechSynthesisUtterance(clean);
           u.lang = targetLang === 'en' ? 'en-US' : 'ja-JP';
           u.rate = rate;
+          u.onend = notifyDone;
+          u.onerror = notifyDone;
           window.speechSynthesis.speak(u);
+          return;
         } catch (_) {}
       }
+      notifyDone();
     }
   }
 
@@ -624,6 +991,11 @@
       if (typeof localState.showReading === 'boolean') state.showReading = localState.showReading;
       if (typeof localState.showTopicChips === 'boolean') state.showTopicChips = localState.showTopicChips;
       if (typeof localState.showMeaning === 'boolean') state.showMeaning = localState.showMeaning;
+      if (typeof localState.blindListening === 'boolean') state.blindListening = localState.blindListening;
+      if (typeof localState.handsFree === 'boolean') state.handsFree = localState.handsFree;
+      if ([2, 3, 4, 5].includes(Number(localState.handsFreeSilenceSec))) {
+        state.handsFreeSilenceSec = Number(localState.handsFreeSilenceSec);
+      }
       if (localState.conversations && typeof localState.conversations === 'object') {
         state.conversations = sanitizeLocalConversations(localState.conversations);
       }
@@ -695,13 +1067,15 @@
     });
     const inp = $('#chatInput');
     if (inp) {
-      inp.placeholder = state.mode === 'opic'
-        ? '영어로 OPIc 답변을 말해 보세요...'
-        : (state.mode === 'crisis'
-          ? (state.lang === 'en' ? '영어로 이 돌발상황에 대처해 보세요...' : '일본어로 이 돌발상황에 대처해 보세요...')
-          : (state.mode === 'tmi'
-            ? (state.lang === 'en' ? '이 문화 TMI에 대해 영어로 물어보거나 반응해 보세요...' : '이 문화 TMI에 대해 일본어로 물어보거나 반응해 보세요...')
-            : (state.lang === 'en' ? '영어로 편하게 말해 보세요...' : '일본어로 편하게 말해 보세요...')));
+      inp.placeholder = state.handsFree
+        ? `핸즈프리 ON · 말 멈추면 ${state.handsFreeSilenceSec || 3}초 뒤 자동 전송`
+        : (state.mode === 'opic'
+          ? '영어로 OPIc 답변을 말해 보세요...'
+          : (state.mode === 'crisis'
+            ? (state.lang === 'en' ? '영어로 이 돌발상황에 대처해 보세요...' : '일본어로 이 돌발상황에 대처해 보세요...')
+            : (state.mode === 'tmi'
+              ? (state.lang === 'en' ? '이 문화 TMI에 대해 영어로 물어보거나 반응해 보세요...' : '이 문화 TMI에 대해 일본어로 물어보거나 반응해 보세요...')
+              : (state.lang === 'en' ? '영어로 편하게 말해 보세요...' : '일본어로 편하게 말해 보세요...'))));
     }
     renderDrawerState();
   }
@@ -763,10 +1137,11 @@
   function renderMessages() {
     const p = getActivePersonaObj();
     const convKey = getActiveConversationKey();
-    const msgs = getMessages(convKey, state.mode === 'opic' ? 'en' : state.lang);
+    const effectiveLang = state.mode === 'opic' ? 'en' : state.lang;
+    const msgs = getMessages(convKey, effectiveLang);
     const container = $('#chatMessages');
 
-    let html = msgs.map((m) => {
+    let html = msgs.map((m, msgIdx) => {
       if (m.role === 'user') {
         const chk = m.check;
         const userKoHtml = chk && chk.userKo
@@ -780,6 +1155,7 @@
             ? '✓ 자연스러워요'
             : (st === 'fix' ? '✏️ 이렇게 말해보세요' : '💡 더 자연스럽게');
           const showExample = Boolean(chk.naturalJp && (st !== 'perfect' || chk.naturalJp !== m.text || chk.naturalReading));
+          const bmSaved = chk.naturalJp ? isPhraseSaved(chk.naturalJp) : false;
           const fixRows = Array.isArray(chk.fixPoints) && chk.fixPoints.length > 0
             ? `<div class="fix-points">${chk.fixPoints.map((fp) => `
                 <div class="fix-row">
@@ -794,7 +1170,12 @@
             <div class="check-card">
               <div class="check-head">
                 <span class="check-tag ${st}">${tagLabel}</span>
-                ${chk.naturalJp ? `<button class="quiet-btn btn-speak" data-text="${escapeHtml(chk.naturalJp)}" type="button">🔊 예문 듣기</button>` : ''}
+                ${chk.naturalJp ? `
+                  <div class="check-head-actions">
+                    <button class="quiet-btn btn-speak" data-text="${escapeHtml(chk.naturalJp)}" type="button">🔊 예문 듣기</button>
+                    <button class="btn-bookmark ${bmSaved ? 'saved' : ''}" data-bm-text="${escapeHtml(chk.naturalJp)}" data-bm-ipa="${escapeHtml(chk.naturalIpa || '')}" data-bm-reading="${escapeHtml(chk.naturalReading || '')}" data-bm-ko="${escapeHtml(chk.naturalKo || '')}" data-bm-lang="${effectiveLang}" data-bm-persona="${escapeHtml(p.name)}" type="button" title="내 표현장에 저장">${bmSaved ? '★' : '☆'}</button>
+                  </div>
+                ` : ''}
               </div>
               ${showExample ? `
                 <div class="check-example">
@@ -863,6 +1244,10 @@
           })()
         : '';
 
+      const revealKey = `${convKey}:${msgIdx}:${String(m.jp || '').slice(0, 24)}`;
+      const isBlurred = Boolean(state.blindListening && !revealedMsgKeys.has(revealKey));
+      const aiSaved = isPhraseSaved(m.jp);
+
       return `
         <div class="msg ai">
           <div class="ai-row">
@@ -871,12 +1256,18 @@
               ${m.metaTag ? `<div class="ai-meta-tag">${escapeHtml(m.metaTag)}</div>` : ''}
               ${crisisCardHtml}
               ${tmiCardHtml}
-              <div class="ai-jp">${escapeHtml(m.jp)}</div>
-              ${state.showReading && m.ipa ? `<div class="ai-ipa">${escapeHtml(m.ipa)}</div>` : ''}
-              ${state.showReading && m.reading ? `<div class="ai-reading">${escapeHtml(m.reading)}</div>` : ''}
-              ${state.showMeaning && m.ko ? `<div class="ai-ko">${escapeHtml(m.ko)}</div>` : ''}
+              <div class="blind-wrap ${isBlurred ? 'blind-hidden' : ''}" data-reveal-key="${escapeHtml(revealKey)}">
+                <div class="blind-text">
+                  <div class="ai-jp">${escapeHtml(m.jp)}</div>
+                  ${state.showReading && m.ipa ? `<div class="ai-ipa">${escapeHtml(m.ipa)}</div>` : ''}
+                  ${state.showReading && m.reading ? `<div class="ai-reading">${escapeHtml(m.reading)}</div>` : ''}
+                  ${state.showMeaning && m.ko ? `<div class="ai-ko">${escapeHtml(m.ko)}</div>` : ''}
+                </div>
+                ${isBlurred ? '<div class="blind-overlay"><span class="blind-pill">🎧 듣고 탭해서 확인</span></div>' : ''}
+              </div>
               <div class="ai-tools">
                 <button class="quiet-btn btn-speak" data-text="${escapeHtml(m.jp)}" type="button">🔊 듣기</button>
+                <button class="btn-bookmark ${aiSaved ? 'saved' : ''}" data-bm-text="${escapeHtml(m.jp)}" data-bm-ipa="${escapeHtml(m.ipa || '')}" data-bm-reading="${escapeHtml(m.reading || '')}" data-bm-ko="${escapeHtml(m.ko || '')}" data-bm-lang="${effectiveLang}" data-bm-persona="${escapeHtml(p.name)}" type="button" title="내 표현장에 저장">${aiSaved ? '★' : '☆'}</button>
               </div>
             </div>
           </div>
@@ -930,7 +1321,7 @@
   }
 
   // ---------- Unified Chat Turn Executor (Text & One-Shot Audio, Atomic Rollback on Failure) ----------
-  async function executeChatTurn({ displayUserText, userMessage, audioBase64 = '', audioMimeType = '', restoreInputOnFail = false }) {
+  async function executeChatTurn({ displayUserText, userMessage, audioBase64 = '', audioMimeType = '', restoreInputOnFail = false, inputMethod = 'text' }) {
     if (sendingPersonaId) return;
 
     const targetMode = ['opic', 'crisis', 'tmi'].includes(state.mode) ? state.mode : 'free';
@@ -965,6 +1356,7 @@
     renderMessages();
 
     try {
+      const streakNow = loadStreakData();
       const payload = {
         anonId: getAnonId(),
         mode: targetMode,
@@ -977,6 +1369,19 @@
         persona: targetPersona,
         crisisContext: firstCrisisMsg ? { category: firstCrisisMsg.crisisCategory, missionKo: firstCrisisMsg.crisisMission } : null,
         tmiContext: firstTmiMsg ? { countryKo: firstTmiMsg.tmiCountry, titleKo: firstTmiMsg.tmiTitle } : null,
+        telemetry: {
+          inputMethod: audioBase64 ? 'gemini_audio' : inputMethod,
+          deviceType: detectDeviceType(),
+          sessionId: SESSION_ID,
+          sessionTurnIdx: sessionTurnCount + 1,
+          sessionDurationSec: Math.round((Date.now() - sessionStartedAt) / 1000),
+          blindMode: Boolean(state.blindListening),
+          handsFree: Boolean(state.handsFree),
+          savedPhraseCount: savedPhrases.length,
+          streakDays: streakNow.currentStreak || 1,
+          opicGrade: state.opicGrade || 'ALL',
+          tmiRegion: firstTmiMsg?.tmiCode || state.tmiRegion || 'ALL'
+        },
         history: historySnapshot,
         userMessage
       };
@@ -1013,9 +1418,18 @@
         suggestions: Array.isArray(data.suggestions) ? data.suggestions : []
       });
       await saveState();
+      sessionTurnCount += 1;
+      recordTurnForStreak();
+      recordApiUsage(data.tokenUsage);
 
-      if (state.autoSpeak && getActiveConversationKey() === targetConvKey) {
-        speak(data.reply.jp, targetPersona, targetLang);
+      if (getActiveConversationKey() === targetConvKey) {
+        if (state.autoSpeak) {
+          speak(data.reply.jp, targetPersona, targetLang, () => {
+            if (state.handsFree) scheduleHandsFreeMic(targetConvKey, 380);
+          });
+        } else if (state.handsFree) {
+          scheduleHandsFreeMic(targetConvKey, 450);
+        }
       }
     } catch (err) {
       const idx = msgs.indexOf(userMsg);
@@ -1040,14 +1454,15 @@
     }
   }
 
-  async function sendMessage(text) {
+  async function sendMessage(text, inputMethod = 'text') {
     const trimmed = String(text || '').trim();
     if (!trimmed || sendingPersonaId) return;
     if (userWantsRecording) stopMic({ silent: true });
     await executeChatTurn({
       displayUserText: trimmed,
       userMessage: trimmed,
-      restoreInputOnFail: true
+      restoreInputOnFail: true,
+      inputMethod
     });
   }
 
@@ -1253,6 +1668,17 @@
       }
       micLiveText = combined.replace(/\s+/g, ' ').trim();
       $('#chatInput').value = micLiveText;
+
+      if (state.handsFree && userWantsRecording && micLiveText) {
+        clearTimeout(handsFreeSilenceTimer);
+        const waitMs = ([2, 3, 4, 5].includes(Number(state.handsFreeSilenceSec)) ? Number(state.handsFreeSilenceSec) : 3) * 1000;
+        handsFreeSilenceTimer = setTimeout(() => {
+          handsFreeSilenceTimer = null;
+          if (state.handsFree && userWantsRecording && micMode === 'webspeech' && ($('#chatInput').value || micLiveText).trim()) {
+            stopMic({ silent: false });
+          }
+        }, waitMs);
+      }
     };
 
     rec.onerror = (e) => {
@@ -1303,8 +1729,10 @@
     }
   }
 
-  function startMic() {
+  function startMic(opts = {}) {
+    const fromHandsFree = Boolean(opts && opts.fromHandsFree === true);
     if (userWantsRecording || isTranscribing) return;
+    clearHandsFreeTimers();
     stopAudio();
 
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -1315,9 +1743,8 @@
       typeof window.MediaRecorder !== 'undefined'
     );
 
-    // Default: ultra-fast live Web Speech API (streams words live into input with 0ms wait).
-    // Use Gemini Audio only if user explicitly enabled it in Settings OR browser lacks SpeechRecognition (e.g. some mobile browsers).
-    if ((!SR || state.useAiVoice) && canGeminiAudio) {
+    // Hands-free mode needs real-time Web Speech API for silence detection; otherwise respect user toggle
+    if ((!SR || (state.useAiVoice && !state.handsFree)) && canGeminiAudio) {
       startGeminiAudioMic();
       return;
     }
@@ -1335,13 +1762,20 @@
     recordStartedAt = Date.now();
     updateMicButtons();
     launchRecognitionSession();
-    showToast('녹음 시작! 말하는 대로 바로 입력돼요. 끝나면 [끝]을 눌러 주세요.');
+    if (fromHandsFree) {
+      showToast(`🎙️ 말씀해 주세요 (${state.handsFreeSilenceSec || 3}초 침묵 시 자동 전송)`, 1800);
+    } else if (state.handsFree) {
+      showToast(`핸즈프리 시작! 말을 멈추면 ${state.handsFreeSilenceSec || 3}초 뒤 자동 전송돼요.`);
+    } else {
+      showToast('녹음 시작! 말하는 대로 바로 입력돼요. 끝나면 [끝]을 눌러 주세요.');
+    }
   }
 
   let pendingWebSpeechStopFlush = null;
 
   function stopMic(opts = {}) {
     const silent = Boolean(opts && opts.silent === true);
+    clearHandsFreeTimers();
     clearTimeout(micRestartTimer);
     clearInterval(recordTimerInterval);
     recordTimerInterval = null;
@@ -1391,7 +1825,7 @@
       micLiveText = '';
       if (!forceSilent && finalVal) {
         if (state.voiceAutoSend) {
-          sendMessage(finalVal);
+          sendMessage(finalVal, 'webspeech');
           return;
         }
         $('#chatInput').value = finalVal;
@@ -1421,6 +1855,7 @@
 
   // ---------- LinkedIn-Style Partner Profile Modal ----------
   function openProfileModal() {
+    clearHandsFreeTimers();
     const p = getActivePersonaObj();
     $('#profileAvatar').innerHTML = renderAvatarInner(p);
     $('#profileName').textContent = p.name || '';
@@ -1442,8 +1877,8 @@
       state.mode === 'opic'
         ? 'ACTFL OPIc 기준(시제 일관성·필러·구체성·어휘력)으로 IM~AL 등급을 엄격하게 코칭하는 전담 평가관입니다.'
         : (state.mode === 'crisis'
-          ? '32종 1,000개 실제 해외 돌발상황 속 상대방 역할을 리얼하게 연기하며 실전 대처력을 훈련합니다.'
-          : '일본·미국·유럽·호주·중국 500개 현지 문화 TMI로 자연스럽게 수다를 이어가는 파트너입니다.')
+          ? '다양한 실제 해외 돌발상황 속 상대방 역할을 리얼하게 연기하며 실전 대처력을 훈련합니다.'
+          : '일본·미국·유럽·호주·중국 현지 문화 TMI로 자연스럽게 수다를 이어가는 파트너입니다.')
     );
     $('#profileStyle').textContent = p.speechStyle || (
       state.mode === 'opic'
@@ -1457,8 +1892,15 @@
     $('#profileModal').classList.add('hidden');
   }
 
+  function renderSilenceSecChips() {
+    document.querySelectorAll('#silenceSecChips .silence-chip').forEach((b) => {
+      b.classList.toggle('active', Number(b.dataset.sec) === pendingSilenceSec);
+    });
+  }
+
   // ---------- Settings ----------
   async function openSettings() {
+    clearHandsFreeTimers();
     $('#inputApiKey').value = config.apiKey || '';
     $('#selectModel').value = VALID_MODELS.includes(config.model) ? config.model : VALID_MODELS[0];
     const lvlEl = $('#selectLevel');
@@ -1467,6 +1909,14 @@
     $('#rangeSpeed').value = String(r);
     $('#speedVal').textContent = `${r.toFixed(2)}x`;
     $('#toggleAutoSpeak').checked = Boolean(state.autoSpeak);
+    const bl = $('#toggleBlindListening');
+    if (bl) bl.checked = Boolean(state.blindListening);
+    const hf = $('#toggleHandsFree');
+    if (hf) hf.checked = Boolean(state.handsFree);
+    pendingSilenceSec = [2, 3, 4, 5].includes(Number(state.handsFreeSilenceSec)) ? Number(state.handsFreeSilenceSec) : 3;
+    const hfRow = $('#handsFreeDelayRow');
+    if (hfRow) hfRow.classList.toggle('hidden', !state.handsFree);
+    renderSilenceSecChips();
     const vas = $('#toggleVoiceAutoSend');
     if (vas) vas.checked = Boolean(state.voiceAutoSend);
     const aiv = $('#toggleAiVoice');
@@ -1506,6 +1956,11 @@
       state.level = lvlEl.value;
     }
     state.autoSpeak = $('#toggleAutoSpeak').checked;
+    const bl = $('#toggleBlindListening');
+    if (bl) state.blindListening = bl.checked;
+    const hf = $('#toggleHandsFree');
+    if (hf) state.handsFree = hf.checked;
+    state.handsFreeSilenceSec = [2, 3, 4, 5].includes(pendingSilenceSec) ? pendingSilenceSec : 3;
     const vas = $('#toggleVoiceAutoSend');
     if (vas) state.voiceAutoSend = vas.checked;
     const aiv = $('#toggleAiVoice');
@@ -1554,6 +2009,10 @@
   }
 
   function openDrawer() {
+    clearHandsFreeTimers();
+    renderStreakWidget();
+    renderQuotaWidget();
+    updatePhraseCountBadge();
     renderDrawerState();
     $('#modeDrawer').classList.remove('hidden');
   }
@@ -1686,6 +2145,29 @@
     $('#btnCloseSettings').addEventListener('click', closeSettings);
     $('#btnSaveSettings').addEventListener('click', saveSettings);
 
+    const toggleHandsFreeEl = $('#toggleHandsFree');
+    if (toggleHandsFreeEl) {
+      toggleHandsFreeEl.addEventListener('change', (e) => {
+        const hfRow = $('#handsFreeDelayRow');
+        if (hfRow) hfRow.classList.toggle('hidden', !e.target.checked);
+      });
+    }
+
+    const btnOpenPhrases = $('#btnOpenPhrases');
+    if (btnOpenPhrases) btnOpenPhrases.addEventListener('click', openPhrasesModal);
+    const btnClosePhrases = $('#btnClosePhrases');
+    if (btnClosePhrases) btnClosePhrases.addEventListener('click', closePhrasesModal);
+    const btnDonePhrases = $('#btnDonePhrases');
+    if (btnDonePhrases) btnDonePhrases.addEventListener('click', closePhrasesModal);
+    const btnExportPhrases = $('#btnExportPhrases');
+    if (btnExportPhrases) btnExportPhrases.addEventListener('click', exportPhrasesCsv);
+    const phrasesModalEl = $('#phrasesModal');
+    if (phrasesModalEl) {
+      phrasesModalEl.addEventListener('click', (e) => {
+        if (e.target === phrasesModalEl) closePhrasesModal();
+      });
+    }
+
     const btnAdminStats = $('#btnAdminStats');
     const adminPinRow = $('#adminPinRow');
     const inputAdminPin = $('#inputAdminPin');
@@ -1736,6 +2218,7 @@
         if (!$('#settingsModal').classList.contains('hidden')) closeSettings();
         if (!$('#modeDrawer').classList.contains('hidden')) closeDrawer();
         if (!$('#profileModal').classList.contains('hidden')) closeProfileModal();
+        if (!$('#phrasesModal').classList.contains('hidden')) closePhrasesModal();
       }
     });
 
@@ -1894,7 +2377,65 @@
       const chip = e.target.closest('.topic-chip');
       if (chip) {
         const topic = chip.dataset.topic;
-        if (topic) sendMessage(topic);
+        if (topic) sendMessage(topic, 'chip');
+        return;
+      }
+
+      const silenceBtn = e.target.closest('#silenceSecChips .silence-chip');
+      if (silenceBtn) {
+        const sec = Number(silenceBtn.dataset.sec);
+        if ([2, 3, 4, 5].includes(sec)) {
+          pendingSilenceSec = sec;
+          renderSilenceSecChips();
+        }
+        return;
+      }
+
+      const plangBtn = e.target.closest('#phrasesFilter .grade-chip');
+      if (plangBtn) {
+        phrasesFilterLang = plangBtn.dataset.plang || 'ALL';
+        renderPhrasesList();
+        return;
+      }
+
+      const spkPhrase = e.target.closest('.btn-speak-phrase');
+      if (spkPhrase) {
+        speak(spkPhrase.dataset.text, null, spkPhrase.dataset.lang || 'ja');
+        return;
+      }
+
+      const delPhrase = e.target.closest('.btn-del-phrase');
+      if (delPhrase) {
+        const id = delPhrase.dataset.id;
+        savedPhrases = savedPhrases.filter((p) => p.id !== id);
+        writeLocalJson(LS_SAVED_PHRASES_KEY, savedPhrases);
+        updatePhraseCountBadge();
+        renderPhrasesList();
+        renderMessages();
+        showToast('표현을 삭제했어요');
+        return;
+      }
+
+      const bmBtn = e.target.closest('.btn-bookmark');
+      if (bmBtn) {
+        toggleSavedPhrase({
+          text: bmBtn.dataset.bmText,
+          ipa: bmBtn.dataset.bmIpa,
+          reading: bmBtn.dataset.bmReading,
+          ko: bmBtn.dataset.bmKo,
+          lang: bmBtn.dataset.bmLang,
+          personaName: bmBtn.dataset.bmPersona
+        });
+        return;
+      }
+
+      const blindEl = e.target.closest('.blind-wrap.blind-hidden');
+      if (blindEl) {
+        const key = blindEl.dataset.revealKey;
+        if (key) revealedMsgKeys.add(key);
+        blindEl.classList.remove('blind-hidden');
+        const ov = blindEl.querySelector('.blind-overlay');
+        if (ov) ov.remove();
         return;
       }
 
@@ -1917,6 +2458,10 @@
 
   async function init() {
     loadSeenTopics();
+    loadSavedPhrases();
+    renderStreakWidget();
+    renderQuotaWidget();
+    setInterval(() => tickStudyTime(10), 10000);
     bind();
     await loadAll();
     syncActivePersonaForLang(state.lang);

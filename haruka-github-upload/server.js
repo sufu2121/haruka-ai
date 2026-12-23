@@ -1272,7 +1272,15 @@ async function callGeminiJsonWithFailover({
         if (!parsedJson || typeof parsedJson !== 'object') {
           throw new Error('Malformed JSON object from model');
         }
-        return { parsedJson, modelUsed: model };
+        const um = envelope?.usageMetadata || {};
+        const promptTokens = Number(um.promptTokenCount) || 0;
+        const outputTokens = Number(um.candidatesTokenCount) || 0;
+        const totalTokens = Number(um.totalTokenCount) || (promptTokens + outputTokens);
+        return {
+          parsedJson,
+          modelUsed: model,
+          tokenUsage: { promptTokens, outputTokens, totalTokens }
+        };
       }
     } catch (err) {
       lastErr = err;
@@ -1467,6 +1475,12 @@ function loadLocalEventsToMemory() {
 
 let memoryEvents = loadLocalEventsToMemory();
 
+function clampInt(val, min = 0, max = 10000000) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return min;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
 function recordAnonymousEvent(evt) {
   const safeEvt = {
     ts: new Date().toISOString(),
@@ -1475,9 +1489,26 @@ function recordAnonymousEvent(evt) {
     personaId: String(evt.personaId || 'unknown').replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 40) || 'unknown',
     modelUsed: String(evt.modelUsed || 'unknown').replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 40) || 'unknown',
     checkStatus: ['perfect', 'natural', 'fix'].includes(evt.checkStatus) ? evt.checkStatus : 'natural',
-    fixCount: Number.isFinite(Number(evt.fixCount)) ? Math.max(0, Math.trunc(Number(evt.fixCount))) : 0,
-    latencyMs: Number.isFinite(Number(evt.latencyMs)) ? Math.max(0, Math.round(Number(evt.latencyMs))) : 0,
-    hadHangul: Boolean(evt.hadHangul)
+    fixCount: clampInt(evt.fixCount, 0, 20),
+    latencyMs: clampInt(evt.latencyMs, 0, 120000),
+    hadHangul: Boolean(evt.hadHangul),
+    mode: ['free', 'opic', 'crisis', 'tmi'].includes(evt.mode) ? evt.mode : 'free',
+    level: ['beginner', 'intermediate', 'native'].includes(evt.level) ? evt.level : 'intermediate',
+    inputMethod: ['text', 'webspeech', 'gemini_audio', 'chip'].includes(evt.inputMethod) ? evt.inputMethod : 'text',
+    promptTokens: clampInt(evt.promptTokens, 0, 200000),
+    outputTokens: clampInt(evt.outputTokens, 0, 200000),
+    totalTokens: clampInt(evt.totalTokens, 0, 400000),
+    userCharLen: clampInt(evt.userCharLen, 0, 5000),
+    replyCharLen: clampInt(evt.replyCharLen, 0, 5000),
+    deviceType: ['mobile', 'desktop'].includes(evt.deviceType) ? evt.deviceType : 'unknown',
+    sessionId: String(evt.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24),
+    sessionTurnIdx: clampInt(evt.sessionTurnIdx, 1, 10000),
+    sessionDurationSec: clampInt(evt.sessionDurationSec, 0, 86400),
+    blindMode: Boolean(evt.blindMode),
+    handsFree: Boolean(evt.handsFree),
+    savedPhraseCount: clampInt(evt.savedPhraseCount, 0, 5000),
+    streakDays: clampInt(evt.streakDays, 0, 3650),
+    scenarioTag: String(evt.scenarioTag || '').replace(/[^a-zA-Z0-9_:.-]/g, '').slice(0, 48)
   };
 
   memoryEvents.push(safeEvt);
@@ -1509,7 +1540,24 @@ function recordAnonymousEvent(evt) {
         check_status: safeEvt.checkStatus,
         fix_count: safeEvt.fixCount,
         latency_ms: safeEvt.latencyMs,
-        had_hangul: safeEvt.hadHangul
+        had_hangul: safeEvt.hadHangul,
+        mode: safeEvt.mode,
+        level: safeEvt.level,
+        input_method: safeEvt.inputMethod,
+        prompt_tokens: safeEvt.promptTokens,
+        output_tokens: safeEvt.outputTokens,
+        total_tokens: safeEvt.totalTokens,
+        user_char_len: safeEvt.userCharLen,
+        reply_char_len: safeEvt.replyCharLen,
+        device_type: safeEvt.deviceType,
+        session_id: safeEvt.sessionId,
+        session_turn_idx: safeEvt.sessionTurnIdx,
+        session_duration_sec: safeEvt.sessionDurationSec,
+        blind_mode: safeEvt.blindMode,
+        hands_free: safeEvt.handsFree,
+        saved_phrase_count: safeEvt.savedPhraseCount,
+        streak_days: safeEvt.streakDays,
+        scenario_tag: safeEvt.scenarioTag
       })
     }).then(async (r) => {
       if (!r.ok) {
@@ -1554,7 +1602,24 @@ async function readAnalyticsEvents() {
             checkStatus: r.check_status,
             fixCount: r.fix_count,
             latencyMs: r.latency_ms,
-            hadHangul: r.had_hangul
+            hadHangul: r.had_hangul,
+            mode: r.mode || 'free',
+            level: r.level || 'intermediate',
+            inputMethod: r.input_method || 'text',
+            promptTokens: Number(r.prompt_tokens) || 0,
+            outputTokens: Number(r.output_tokens) || 0,
+            totalTokens: Number(r.total_tokens) || 0,
+            userCharLen: Number(r.user_char_len) || 0,
+            replyCharLen: Number(r.reply_char_len) || 0,
+            deviceType: r.device_type || 'unknown',
+            sessionId: r.session_id || '',
+            sessionTurnIdx: Number(r.session_turn_idx) || 1,
+            sessionDurationSec: Number(r.session_duration_sec) || 0,
+            blindMode: Boolean(r.blind_mode),
+            handsFree: Boolean(r.hands_free),
+            savedPhraseCount: Number(r.saved_phrase_count) || 0,
+            streakDays: Number(r.streak_days) || 1,
+            scenarioTag: r.scenario_tag || ''
           }));
           supabaseReadCache = { rows: mapped, fetchedAt: Date.now() };
           return mapped;
@@ -1571,25 +1636,50 @@ async function readAnalyticsEvents() {
 
 function aggregateAnalytics(events) {
   const uniqueUsers = new Set();
+  const sessionMaxSec = new Map();
   const byLang = { ja: 0, en: 0 };
+  const byMode = { free: 0, opic: 0, crisis: 0, tmi: 0 };
+  const byLevel = { beginner: 0, intermediate: 0, native: 0 };
+  const byInputMethod = { text: 0, webspeech: 0, gemini_audio: 0, chip: 0 };
+  const byDevice = { mobile: 0, desktop: 0, unknown: 0 };
   const byPersona = {};
   const byStatus = { perfect: 0, natural: 0, fix: 0 };
   const byModel = {};
   const byDate = {};
   let totalLatency = 0;
+  let totalTokens = 0;
+  let totalUserChars = 0;
   let hangulCount = 0;
+  let blindCount = 0;
+  let handsFreeCount = 0;
 
   for (const e of events) {
     uniqueUsers.add(e.anonId || 'anon');
     if (e.lang === 'en') byLang.en++; else byLang.ja++;
+    byMode[e.mode || 'free'] = (byMode[e.mode || 'free'] || 0) + 1;
+    byLevel[e.level || 'intermediate'] = (byLevel[e.level || 'intermediate'] || 0) + 1;
+    byInputMethod[e.inputMethod || 'text'] = (byInputMethod[e.inputMethod || 'text'] || 0) + 1;
+    byDevice[e.deviceType || 'unknown'] = (byDevice[e.deviceType || 'unknown'] || 0) + 1;
     byPersona[e.personaId || 'unknown'] = (byPersona[e.personaId || 'unknown'] || 0) + 1;
     if (byStatus[e.checkStatus] !== undefined) byStatus[e.checkStatus]++;
     byModel[e.modelUsed || 'unknown'] = (byModel[e.modelUsed || 'unknown'] || 0) + 1;
     const day = String(e.ts || '').slice(0, 10) || 'unknown';
     byDate[day] = (byDate[day] || 0) + 1;
     totalLatency += Number(e.latencyMs) || 0;
+    totalTokens += Number(e.totalTokens) || 0;
+    totalUserChars += Number(e.userCharLen) || 0;
     if (e.hadHangul) hangulCount++;
+    if (e.blindMode) blindCount++;
+    if (e.handsFree) handsFreeCount++;
+    if (e.sessionId) {
+      const prevSec = sessionMaxSec.get(e.sessionId) || 0;
+      const curSec = Number(e.sessionDurationSec) || 0;
+      if (curSec > prevSec) sessionMaxSec.set(e.sessionId, curSec);
+    }
   }
+
+  let totalStudySec = 0;
+  for (const sec of sessionMaxSec.values()) totalStudySec += sec;
 
   const totalTurns = events.length;
   return {
@@ -1598,10 +1688,20 @@ function aggregateAnalytics(events) {
     lastSupabaseError,
     totalTurns,
     uniqueUsers: uniqueUsers.size,
+    uniqueSessions: sessionMaxSec.size,
+    totalStudyMinutes: Math.round(totalStudySec / 60),
+    totalTokens,
+    avgUserCharLen: totalTurns ? Math.round(totalUserChars / totalTurns) : 0,
     avgLatencyMs: totalTurns ? Math.round(totalLatency / totalTurns) : 0,
     perfectRate: totalTurns ? Math.round((byStatus.perfect / totalTurns) * 100) : 0,
     hangulFallbackRate: totalTurns ? Math.round((hangulCount / totalTurns) * 100) : 0,
+    blindRate: totalTurns ? Math.round((blindCount / totalTurns) * 100) : 0,
+    handsFreeRate: totalTurns ? Math.round((handsFreeCount / totalTurns) * 100) : 0,
     byLang,
+    byMode,
+    byLevel,
+    byInputMethod,
+    byDevice,
     byPersona,
     byStatus,
     byModel,
@@ -1883,9 +1983,15 @@ async function handleApi(req, res, parsedUrl) {
       return sendJson(res, 200, aggregateAnalytics(events));
     }
 
-    const header = 'ts,anon_id,lang,persona_id,model_used,check_status,fix_count,latency_ms,had_hangul';
+    const header = 'ts,anon_id,session_id,session_turn_idx,session_duration_sec,device_type,lang,mode,level,persona_id,scenario_tag,input_method,model_used,prompt_tokens,output_tokens,total_tokens,user_char_len,reply_char_len,check_status,fix_count,latency_ms,had_hangul,blind_mode,hands_free,saved_phrase_count,streak_days';
     const rows = events.map((e) =>
-      [e.ts, e.anonId, e.lang, e.personaId, e.modelUsed, e.checkStatus, e.fixCount, e.latencyMs, e.hadHangul]
+      [
+        e.ts, e.anonId, e.sessionId, e.sessionTurnIdx, e.sessionDurationSec, e.deviceType,
+        e.lang, e.mode, e.level, e.personaId, e.scenarioTag, e.inputMethod, e.modelUsed,
+        e.promptTokens, e.outputTokens, e.totalTokens, e.userCharLen, e.replyCharLen,
+        e.checkStatus, e.fixCount, e.latencyMs, e.hadHangul, e.blindMode, e.handsFree,
+        e.savedPhraseCount, e.streakDays
+      ]
         .map(csvCell)
         .join(',')
     );
@@ -2011,7 +2117,7 @@ async function handleApi(req, res, parsedUrl) {
       includeSuggestions
     });
 
-    const { parsedJson, modelUsed } = await callGeminiJsonWithFailover({
+    const { parsedJson, modelUsed, tokenUsage } = await callGeminiJsonWithFailover({
       models: attempts,
       systemInstruction,
       contents,
@@ -2023,6 +2129,12 @@ async function handleApi(req, res, parsedUrl) {
     });
 
     const normalized = normalizeChatResponse(parsedJson, rawMsg, Boolean(audio && !rawMsg));
+    const tele = body.telemetry && typeof body.telemetry === 'object' ? body.telemetry : {};
+    const scenarioTag = mode === 'crisis' && body.crisisContext?.category
+      ? `crisis:${body.crisisContext.category}`
+      : (mode === 'tmi' && body.tmiContext?.countryKo
+        ? `tmi:${tele.tmiRegion || 'world'}`
+        : (mode === 'opic' ? `opic:${tele.opicGrade || 'ALL'}` : 'free'));
 
     recordAnonymousEvent({
       anonId: body.anonId,
@@ -2032,10 +2144,27 @@ async function handleApi(req, res, parsedUrl) {
       checkStatus: normalized.check.status,
       fixCount: normalized.check.fixPoints.length,
       latencyMs: Date.now() - t0,
-      hadHangul: /[\uAC00-\uD7A3]/.test(normalized.userTranscript)
+      hadHangul: /[\uAC00-\uD7A3]/.test(normalized.userTranscript),
+      mode,
+      level,
+      inputMethod: audio ? 'gemini_audio' : (tele.inputMethod || 'text'),
+      promptTokens: tokenUsage?.promptTokens || 0,
+      outputTokens: tokenUsage?.outputTokens || 0,
+      totalTokens: tokenUsage?.totalTokens || 0,
+      userCharLen: normalized.userTranscript.length,
+      replyCharLen: normalized.reply.jp.length,
+      deviceType: tele.deviceType || 'unknown',
+      sessionId: tele.sessionId || '',
+      sessionTurnIdx: tele.sessionTurnIdx || 1,
+      sessionDurationSec: tele.sessionDurationSec || 0,
+      blindMode: Boolean(tele.blindMode),
+      handsFree: Boolean(tele.handsFree),
+      savedPhraseCount: tele.savedPhraseCount || 0,
+      streakDays: tele.streakDays || 1,
+      scenarioTag
     });
 
-    return sendJson(res, 200, { ...normalized, modelUsed });
+    return sendJson(res, 200, { ...normalized, modelUsed, tokenUsage });
   }
 
   return sendJson(res, 404, { error: 'API endpoint not found' });

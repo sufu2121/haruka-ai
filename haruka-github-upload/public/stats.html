@@ -70,15 +70,27 @@
 
     <section class="kpis">
       <div class="card"><div class="kpi-label">총 대화 턴 수</div><div class="kpi-val" id="kTurns">-</div></div>
-      <div class="card"><div class="kpi-label">익명 사용자 수</div><div class="kpi-val" id="kUsers">-</div></div>
-      <div class="card"><div class="kpi-label">평균 AI 응답 속도</div><div class="kpi-val" id="kLatency">-</div></div>
+      <div class="card"><div class="kpi-label">익명 사용자 / 세션</div><div class="kpi-val" id="kUsers">-</div></div>
+      <div class="card"><div class="kpi-label">누적 학습 시간</div><div class="kpi-val" id="kStudy">-</div></div>
       <div class="card"><div class="kpi-label">완벽 발화 비율</div><div class="kpi-val" id="kPerfect">-</div></div>
+      <div class="card"><div class="kpi-label">평균 AI 응답 속도</div><div class="kpi-val" id="kLatency">-</div></div>
+      <div class="card"><div class="kpi-label">평균 발화 길이 (MLU)</div><div class="kpi-val" id="kMlu">-</div></div>
+      <div class="card"><div class="kpi-label">누적 사용 토큰</div><div class="kpi-val" id="kTokens">-</div></div>
+      <div class="card"><div class="kpi-label">블라인드 / 핸즈프리</div><div class="kpi-val" id="kFeatures">-</div></div>
     </section>
 
     <section class="grid2">
       <div class="card">
         <h2>언어별 사용 비율</h2>
         <div id="langBars"></div>
+      </div>
+      <div class="card">
+        <h2>학습 모드별 분포</h2>
+        <div id="modeBars"></div>
+      </div>
+      <div class="card">
+        <h2>입력 방식 (음성 vs 텍스트)</h2>
+        <div id="inputBars"></div>
       </div>
       <div class="card">
         <h2>교정 상태 분포</h2>
@@ -91,6 +103,14 @@
       <div class="card">
         <h2>모델별 응답 (Failover 현황)</h2>
         <div id="modelBars"></div>
+      </div>
+      <div class="card">
+        <h2>난이도별 분포</h2>
+        <div id="levelBars"></div>
+      </div>
+      <div class="card">
+        <h2>접속 기기 분포</h2>
+        <div id="deviceBars"></div>
       </div>
     </section>
   </div>
@@ -145,14 +165,30 @@
         document.getElementById('statsWrap').classList.remove('hidden');
 
         document.getElementById('kTurns').textContent = `${d.totalTurns}턴`;
-        document.getElementById('kUsers').textContent = `${d.uniqueUsers}명`;
-        document.getElementById('kLatency').textContent = d.avgLatencyMs ? `${(d.avgLatencyMs / 1000).toFixed(2)}s` : '-';
+        document.getElementById('kUsers').textContent = `${d.uniqueUsers}명 / ${d.uniqueSessions || 0}회`;
+        document.getElementById('kStudy').textContent = `${d.totalStudyMinutes || 0}분`;
         document.getElementById('kPerfect').textContent = `${d.perfectRate}%`;
+        document.getElementById('kLatency').textContent = d.avgLatencyMs ? `${(d.avgLatencyMs / 1000).toFixed(2)}s` : '-';
+        document.getElementById('kMlu').textContent = `${d.avgUserCharLen || 0}자`;
+        document.getElementById('kTokens').textContent = (d.totalTokens || 0).toLocaleString();
+        document.getElementById('kFeatures').textContent = `${d.blindRate || 0}% / ${d.handsFreeRate || 0}%`;
         const errPart = d.lastSupabaseError ? ` · ⚠️ Supabase 오류: ${d.lastSupabaseError}` : '';
         document.getElementById('storageNote').textContent =
-          `저장소: ${d.storage === 'supabase' ? 'Supabase 클라우드 DB (영구 저장)' : '임시 로컬 파일 (Render 영구 저장은 Supabase 환경변수 연결 필요)'} · 대화 원문 및 API 키 미수집 (완전 익명)${errPart}`;
+          `저장소: ${d.storage === 'supabase' ? 'Supabase 클라우드 DB (26개 연구용 메타데이터 영구 저장)' : '임시 로컬 파일'} · 대화 원문 및 API 키 미수집 (완전 익명)${errPart}`;
 
         renderBars('langBars', [['🇯🇵 일본어', d.byLang.ja || 0], ['🇺🇸 영어', d.byLang.en || 0]], d.totalTurns, 'blue');
+        renderBars('modeBars', [
+          ['💬 자유 대화', d.byMode?.free || 0],
+          ['🎯 OPIc 코칭', d.byMode?.opic || 0],
+          ['⚡ 돌발상황', d.byMode?.crisis || 0],
+          ['🌍 세계 문화 TMI', d.byMode?.tmi || 0]
+        ], d.totalTurns, 'blue');
+        renderBars('inputBars', [
+          ['🎙️ 실시간 음성 (WebSpeech)', d.byInputMethod?.webspeech || 0],
+          ['🎧 AI 정밀 음성 (Audio)', d.byInputMethod?.gemini_audio || 0],
+          ['⌨️ 키보드 입력', d.byInputMethod?.text || 0],
+          ['💡 추천 칩 클릭', d.byInputMethod?.chip || 0]
+        ], d.totalTurns, 'green');
         renderBars('statusBars', [
           ['✓ 자연스러워요 (perfect)', d.byStatus.perfect || 0],
           ['💡 더 자연스럽게 (natural)', d.byStatus.natural || 0],
@@ -160,6 +196,15 @@
         ], d.totalTurns, 'green');
         renderBars('personaBars', Object.entries(d.byPersona || {}).sort((a, b) => b[1] - a[1]), d.totalTurns);
         renderBars('modelBars', Object.entries(d.byModel || {}).sort((a, b) => b[1] - a[1]), d.totalTurns, 'amber');
+        renderBars('levelBars', [
+          ['입문 (beginner)', d.byLevel?.beginner || 0],
+          ['일상 (intermediate)', d.byLevel?.intermediate || 0],
+          ['원어민 (native)', d.byLevel?.native || 0]
+        ], d.totalTurns);
+        renderBars('deviceBars', [
+          ['📱 모바일', d.byDevice?.mobile || 0],
+          ['💻 PC / 데스크톱', d.byDevice?.desktop || 0]
+        ], d.totalTurns, 'amber');
       } catch (_) {
         errEl.textContent = '⚠️ 서버 연결에 실패했습니다.';
       }
