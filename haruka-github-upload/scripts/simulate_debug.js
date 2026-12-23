@@ -211,8 +211,8 @@ async function run() {
       assert([r1.status, r2.status, r3.status, r4.status].every((s) => s === 400), 'expected all 400');
     });
 
-    await test('POST /api/ai/transcribe rejects non-base64 garbage audio with 400', async () => {
-      const r = await fetch(`${BASE}/api/ai/transcribe`, {
+    await test('POST /api/ai/chat rejects non-base64 garbage audio with 400', async () => {
+      const r = await fetch(`${BASE}/api/ai/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ apiKey: 'AIzaTestKey1234567890', audioBase64: '!!!not_base64$$$' })

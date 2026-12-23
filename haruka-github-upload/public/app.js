@@ -10,6 +10,266 @@
   const LS_STATE_KEY = 'kotoba_state_v2';
   const LS_CONFIG_KEY = 'kotoba_config_v2';
   const LS_ANON_KEY = 'haruka_anon_id';
+  const LS_SEEN_TOPICS_KEY = 'haruka_seen_topics_v1';
+  const LS_SEEN_OPIC_KEY = 'haruka_seen_opic_v1';
+  const LS_SEEN_CRISIS_KEY = 'haruka_seen_crisis_v1';
+  const LS_SEEN_TMI_KEY = 'haruka_seen_tmi_v1';
+
+  const TMI_FLAG = { jp: '🇯🇵', us: '🇺🇸', eu: '🇪🇺', au: '🇦🇺', cn: '🇨🇳' };
+
+  const TMI_PERSONA = {
+    id: 'tmi_guide',
+    avatar: '🌍',
+    avatarImg: '/assets/tmi/world.jpg',
+    voicevoxSpeaker: 8,
+    edgeVoice: 'ja-JP-NanamiNeural',
+    edgePitch: 4,
+    name: '세계 문화 TMI',
+    role: '나라별 현지 문화 수다 · 500개',
+    defaultOpening: {
+      jp: '日本のコンビニのコピー機って、書類印刷だけじゃなくてライブチケット発券や住民票まで取れるんだよ！すごくない？',
+      ko: '일본 편의점 복사기는 인쇄뿐 아니라 콘서트 티켓 발권이나 주민등록등본 발급까지 된대! 대단하지 않아?',
+      suggestions: []
+    }
+  };
+
+  const CRISIS_META = {
+    restaurant_spill: ['💧', '식당 물 쏟음'], cafe_wrong_order: ['☕', '카페 오주문'],
+    hotel_booking: ['🏨', '호텔 예약 문제'], airport_delay: ['✈️', '항공편 지연'],
+    subway_lost: ['🚇', '지하철 길 잃음'], taxi_fare: ['🚕', '택시 요금 문제'],
+    shop_defect: ['🛍️', '불량 상품 교환'], pharmacy_sick: ['💊', '약국·증상 설명'],
+    wallet_lost: ['👛', '지갑 분실'], job_interview: ['💼', '압박 면접'],
+    office_crash: ['💻', '회의 직전 오류'], noisy_neighbor: ['🔊', '층간 소음'],
+    delivery_wrong: ['📦', '배달 오배송'], full_restaurant: ['🍽️', '만석·예약 확인'],
+    sudden_rain: ['☔', '갑작스러운 폭우'], friend_late: ['⏰', '약속 지각'],
+    luggage_missing: ['🧳', '수하물 분실'], wifi_down: ['📶', '와이파이 끊김'],
+    phone_dead: ['🪫', '배터리 방전'], card_declined: ['💳', '카드 결제 거절'],
+    wrong_seat: ['💺', '지정석 착오'], allergy_food: ['🥜', '음식 알레르기'],
+    dress_code: ['👔', '드레스코드 제한'], noise_complaint: ['🚪', '호텔 소음'],
+    locked_out: ['🔑', '열쇠 잠김'], language_barrier: ['🗣️', '의사소통 오해'],
+    wrong_bill: ['🧾', '계산서 오류'], pet_trouble: ['🐶', '반려동물 해프닝'],
+    gym_awkward: ['🏋️', '헬스장 기구 문제'], concert_ticket: ['🎫', '티켓 확인 문제'],
+    museum_rule: ['🖼️', '전시관 규정 안내'], elevator_stuck: ['🛗', '엘리베이터 정지']
+  };
+
+  const CRISIS_PERSONA = {
+    id: 'crisis_roleplay',
+    avatar: '⚡',
+    voicevoxSpeaker: 11,
+    edgeVoice: 'ja-JP-KeitaNeural',
+    edgePitch: 3,
+    name: '돌발상황 롤플레이',
+    role: '실전 위기 대처 · 1,000개 상황',
+    defaultOpening: {
+      jp: 'あっ、すみません！水をこぼしてしまいました。',
+      ko: '어머 죄송합니다! 물을 쏟아 버렸어요.',
+      suggestions: []
+    }
+  };
+
+  const OPIC_PERSONA = {
+    id: 'opic_coach_eva',
+    avatar: '🎯',
+    avatarImg: '/assets/avatars/en_teacher_emma.jpg',
+    voicevoxSpeaker: 2,
+    edgeVoice: 'en-US-EmmaNeural',
+    edgePitch: 0,
+    name: 'Emma (OPIc 코치)',
+    role: 'OPIc 엄격 채점 · IM~AL 코칭',
+    defaultOpening: {
+      jp: "Hi! I'm Emma, your OPIc speaking coach. Tell me anything you'd like to practice, or tap [🎲 OPIc 기출 랜덤] to get a real test question!",
+      ipa: '/haɪ! aɪm ˈɛmə, jʊər ˈoʊpɪk ˈspiːkɪŋ koʊtʃ/',
+      reading: '하이! 아임 엠마, 유어 오픽 스피킹 코치.',
+      ko: '안녕하세요! OPIc 전담 코치 Emma입니다. 연습하고 싶은 주제를 먼저 말씀하시거나 [🎲 OPIc 기출]을 눌러 실전 문제를 받아보세요!',
+      suggestions: ["Let's start a practice question!", 'I want to practice my home topic', 'Ask me an unexpected roleplay']
+    }
+  };
+
+  // Lazy On-Demand Unified DBs (only fetched on first use of each mode -> 23x faster initial load!)
+  const dbStore = { topics: null, opic: null, crisis: null, tmi: null };
+  const dbInFlight = {};
+  const dbSpec = {
+    topics: ['/data/topics-db.json', 'topics'],
+    opic: ['/data/opic-db.json', 'items'],
+    crisis: ['/data/crisis-db.json', 'items'],
+    tmi: ['/data/tmi-db.json', 'items']
+  };
+  let seenTopicIds = new Set();
+  let seenOpicIds = new Set();
+  let seenCrisisIds = new Set();
+  let seenTmiIds = new Set();
+
+  function loadSeenIds(key) {
+    try {
+      const raw = localStorage.getItem(key);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? new Set(arr) : new Set();
+    } catch (_) {
+      return new Set();
+    }
+  }
+
+  function saveSeenIds(key, setObj) {
+    try {
+      localStorage.setItem(key, JSON.stringify([...setObj].slice(-3000)));
+    } catch (_) {}
+  }
+
+  function loadSeenTopics() {
+    seenTopicIds = loadSeenIds(LS_SEEN_TOPICS_KEY);
+    seenOpicIds = loadSeenIds(LS_SEEN_OPIC_KEY);
+    seenCrisisIds = loadSeenIds(LS_SEEN_CRISIS_KEY);
+    seenTmiIds = loadSeenIds(LS_SEEN_TMI_KEY);
+  }
+
+  async function ensureDbLoaded(kind) {
+    if (Array.isArray(dbStore[kind])) return dbStore[kind];
+    if (dbInFlight[kind]) return dbInFlight[kind];
+    const [url, field] = dbSpec[kind];
+    dbInFlight[kind] = fetch(url)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        const arr = Array.isArray(d?.[field]) ? d[field] : [];
+        dbStore[kind] = arr;
+        return arr;
+      })
+      .catch(() => {
+        dbStore[kind] = [];
+        return [];
+      })
+      .finally(() => {
+        delete dbInFlight[kind];
+      });
+    return dbInFlight[kind];
+  }
+
+  function pickUnseenItem(items, seenSet, storageKey, filterFns = []) {
+    if (!Array.isArray(items) || !items.length) return null;
+    let pool = [];
+    for (const fn of filterFns) {
+      pool = items.filter((item) => !seenSet.has(item[0]) && fn(item));
+      if (pool.length) break;
+    }
+    if (!pool.length) pool = items.filter((item) => !seenSet.has(item[0]));
+    if (!pool.length) {
+      seenSet.clear();
+      for (const fn of filterFns) {
+        pool = items.filter(fn);
+        if (pool.length) break;
+      }
+      if (!pool.length) pool = items;
+    }
+    const picked = pool[Math.floor(Math.random() * pool.length)];
+    seenSet.add(picked[0]);
+    saveSeenIds(storageKey, seenSet);
+    return picked;
+  }
+
+  function getPersonaToneCode(personaId) {
+    if (/friend_/.test(personaId)) return 'C';
+    if (/boss_/.test(personaId)) return 'B';
+    return 'P';
+  }
+
+  function getLevelCode(level = state.level) {
+    if (level === 'beginner') return 'B';
+    if (level === 'native') return 'N';
+    return 'I';
+  }
+
+  function buildDefaultOpening(personaId = state.activePersonaId, lang = state.lang) {
+    const p = state.mode === 'opic' ? OPIC_PERSONA : (state.mode === 'crisis' ? CRISIS_PERSONA : (state.mode === 'tmi' ? TMI_PERSONA : getPersona(personaId, lang)));
+    return {
+      role: 'ai',
+      jp: p.defaultOpening.jp,
+      ipa: p.defaultOpening.ipa || '',
+      reading: p.defaultOpening.reading || '',
+      ko: p.defaultOpening.ko,
+      suggestions: Array.isArray(p.defaultOpening.suggestions) ? p.defaultOpening.suggestions : []
+    };
+  }
+
+  async function pickFreshOpening(personaId = state.activePersonaId, lang = state.lang) {
+    const items = await ensureDbLoaded('topics');
+    const wantLvl = getLevelCode();
+    const wantTone = getPersonaToneCode(personaId);
+    const picked = pickUnseenItem(items, seenTopicIds, LS_SEEN_TOPICS_KEY, [
+      (t) => t[2] === wantLvl && t[3] === wantTone,
+      (t) => t[3] === wantTone
+    ]);
+    if (!picked) return buildDefaultOpening(personaId, lang);
+    return {
+      role: 'ai',
+      jp: lang === 'en' ? picked[5] : picked[4],
+      ipa: '',
+      reading: '',
+      ko: picked[6],
+      metaTag: `🎲 선질문 · ${picked[1]}`,
+      suggestions: []
+    };
+  }
+
+  async function pickFreshOpicQuestion(grade = state.opicGrade || 'ALL') {
+    const items = await ensureDbLoaded('opic');
+    const wantGrade = ['IM', 'IH', 'AL'].includes(grade) ? grade : 'ALL';
+    const picked = pickUnseenItem(items, seenOpicIds, LS_SEEN_OPIC_KEY, [
+      (q) => wantGrade === 'ALL' || q[2] === wantGrade
+    ]);
+    if (!picked) return buildDefaultOpening('opic_coach_eva', 'en');
+    return {
+      role: 'ai',
+      jp: picked[3],
+      ipa: '',
+      reading: '',
+      ko: picked[4],
+      metaTag: `🎯 OPIc · ${picked[2]} · ${picked[1]}`,
+      suggestions: []
+    };
+  }
+
+  async function pickFreshCrisis(lang = state.lang) {
+    const items = await ensureDbLoaded('crisis');
+    const wantLvl = getLevelCode();
+    const picked = pickUnseenItem(items, seenCrisisIds, LS_SEEN_CRISIS_KEY, [
+      (c) => c[2] === wantLvl
+    ]);
+    if (!picked) return buildDefaultOpening('crisis_roleplay', lang);
+    const cat = picked[1];
+    const meta = CRISIS_META[cat] || ['⚡', cat];
+    return {
+      role: 'ai',
+      jp: lang === 'en' ? picked[4] : picked[3],
+      ipa: '',
+      reading: '',
+      ko: '',
+      metaTag: `⚡ 돌발상황 · ${meta[1]}`,
+      crisisCategory: cat,
+      crisisMission: picked[5],
+      suggestions: []
+    };
+  }
+
+  async function pickFreshTmi(lang = state.lang, region = state.tmiRegion || 'ALL') {
+    const items = await ensureDbLoaded('tmi');
+    const wantRegion = ['jp', 'us', 'eu', 'au', 'cn'].includes(region) ? region : 'ALL';
+    const picked = pickUnseenItem(items, seenTmiIds, LS_SEEN_TMI_KEY, [
+      (t) => wantRegion === 'ALL' || t[1] === wantRegion
+    ]);
+    if (!picked) return buildDefaultOpening('tmi_guide', lang);
+    const flag = TMI_FLAG[picked[1]] || '🌍';
+    return {
+      role: 'ai',
+      jp: lang === 'en' ? picked[5] : picked[4],
+      ipa: '',
+      reading: '',
+      ko: picked[6],
+      metaTag: `${flag} ${picked[2]} TMI · ${picked[3]}`,
+      tmiCode: picked[1],
+      tmiCountry: picked[2],
+      tmiTitle: picked[3],
+      suggestions: []
+    };
+  }
 
   function getAnonId() {
     try {
@@ -27,6 +287,9 @@
   }
 
   const state = {
+    mode: 'free', // 'free' | 'opic' | 'crisis' | 'tmi'
+    opicGrade: 'ALL',
+    tmiRegion: 'ALL',
     lang: 'ja',
     level: 'intermediate',
     activePersonaId: 'friend_ren',
@@ -130,8 +393,15 @@
           clean.push({
             role: 'ai',
             jp,
+            ipa: String(m.ipa || '').trim(),
             reading: String(m.reading || '').trim(),
             ko: String(m.ko || '').trim(),
+            metaTag: String(m.metaTag || '').trim(),
+            crisisCategory: String(m.crisisCategory || '').trim(),
+            crisisMission: String(m.crisisMission || '').trim(),
+            tmiCode: String(m.tmiCode || '').trim(),
+            tmiCountry: String(m.tmiCountry || '').trim(),
+            tmiTitle: String(m.tmiTitle || '').trim(),
             suggestions: Array.isArray(m.suggestions) ? m.suggestions.filter(Boolean).slice(0, 3) : []
           });
         }
@@ -144,20 +414,25 @@
     return out;
   }
 
-  function getMessages(personaId = state.activePersonaId, lang = state.lang) {
-    if (!state.conversations[personaId] || state.conversations[personaId].length === 0) {
-      const p = getPersona(personaId, lang);
-      state.conversations[personaId] = [
-        {
-          role: 'ai',
-          jp: p.defaultOpening.jp,
-          reading: p.defaultOpening.reading || '',
-          ko: p.defaultOpening.ko,
-          suggestions: Array.isArray(p.defaultOpening.suggestions) ? p.defaultOpening.suggestions : []
-        }
-      ];
+  function getActiveConversationKey() {
+    if (state.mode === 'opic') return 'opic_coach_eva';
+    if (state.mode === 'crisis') return `crisis_${state.lang}`;
+    if (state.mode === 'tmi') return `tmi_${state.lang}`;
+    return state.activePersonaId;
+  }
+
+  function getActivePersonaObj() {
+    if (state.mode === 'opic') return OPIC_PERSONA;
+    if (state.mode === 'crisis') return CRISIS_PERSONA;
+    if (state.mode === 'tmi') return TMI_PERSONA;
+    return getPersona(state.activePersonaId, state.lang);
+  }
+
+  function getMessages(convKey = getActiveConversationKey(), lang = state.lang) {
+    if (!state.conversations[convKey] || state.conversations[convKey].length === 0) {
+      state.conversations[convKey] = [buildDefaultOpening(convKey, lang)];
     }
-    return state.conversations[personaId];
+    return state.conversations[convKey];
   }
 
   // ---------- TTS (Race-Condition Proof: VOICEVOX -> Google TTS -> Browser) ----------
@@ -186,15 +461,21 @@
     stopAudio();
     const mySeq = speakSeq;
     const rate = Math.min(1.6, Math.max(0.75, Number(config.speechRate) || 1.15));
-    const targetLang = langOverride || state.lang || 'ja';
-    const targetPersona = personaOverride || getPersona(state.activePersonaId, targetLang);
+    const targetLang = langOverride || (state.mode === 'opic' ? 'en' : state.lang) || 'ja';
+    const targetPersona = personaOverride || getActivePersonaObj();
     const speaker = targetPersona.voicevoxSpeaker ?? 2;
+    const defaultEdgeVoice = targetLang === 'en' ? 'en-US-AndrewNeural' : 'ja-JP-NanamiNeural';
+    const edgeVoice = (targetPersona.edgeVoice && (
+      (targetLang === 'en' && targetPersona.edgeVoice.startsWith('en-')) ||
+      (targetLang === 'ja' && targetPersona.edgeVoice.startsWith('ja-'))
+    )) ? targetPersona.edgeVoice : defaultEdgeVoice;
+    const edgePitch = Number.isFinite(Number(targetPersona.edgePitch)) ? Number(targetPersona.edgePitch) : 0;
     const controller = new AbortController();
     ttsAbortController = controller;
 
     try {
       const resp = await fetch(
-        `/api/tts?lang=${targetLang}&text=${encodeURIComponent(clean)}&speaker=${speaker}&rate=${rate.toFixed(2)}`,
+        `/api/tts?lang=${targetLang}&text=${encodeURIComponent(clean)}&speaker=${speaker}&voice=${encodeURIComponent(edgeVoice)}&pitch=${edgePitch}&rate=${rate.toFixed(2)}`,
         { signal: controller.signal }
       );
       if (mySeq !== speakSeq) return;
@@ -208,7 +489,7 @@
       const audio = new Audio(url);
       currentAudio = audio;
       audio.preservesPitch = true;
-      audio.playbackRate = engine === 'voicevox' ? 1.0 : rate;
+      audio.playbackRate = (engine === 'voicevox' || engine === 'edge') ? 1.0 : rate;
       const cleanup = () => {
         if (currentAudioUrl === url) {
           URL.revokeObjectURL(url);
@@ -254,6 +535,9 @@
     const localCfg = readLocalJson(LS_CONFIG_KEY);
 
     if (localState) {
+      if (['free', 'opic', 'crisis', 'tmi'].includes(localState.mode)) state.mode = localState.mode;
+      if (['ALL', 'IM', 'IH', 'AL'].includes(localState.opicGrade)) state.opicGrade = localState.opicGrade;
+      if (['ALL', 'jp', 'us', 'eu', 'au', 'cn'].includes(localState.tmiRegion)) state.tmiRegion = localState.tmiRegion;
       if (localState.lang === 'en' || localState.lang === 'ja') state.lang = localState.lang;
       if (['beginner', 'intermediate', 'native'].includes(localState.level)) state.level = localState.level;
       if (localState.activePersonaByLang && typeof localState.activePersonaByLang === 'object') {
@@ -330,34 +614,108 @@
   }
 
   // ---------- Render ----------
+  function getAvatarImgUrl(p) {
+    if (!p) return '';
+    if (p.avatarImg) return p.avatarImg;
+    if (p.id && !['crisis_roleplay', 'tmi_guide', 'opic_coach_eva'].includes(p.id)) {
+      return `/assets/avatars/${p.id}.jpg`;
+    }
+    return '';
+  }
+
+  function renderAvatarInner(p) {
+    const url = getAvatarImgUrl(p);
+    if (url) {
+      return `<img class="avatar-img" src="${escapeHtml(url)}" alt="${escapeHtml(p.name)}" />`;
+    }
+    return escapeHtml(p.avatar || '💬');
+  }
+
   function renderHeader() {
-    const p = getPersona();
-    $('#headerAvatar').textContent = p.avatar;
+    const p = getActivePersonaObj();
+    $('#headerAvatar').innerHTML = renderAvatarInner(p);
     $('#headerName').textContent = p.name;
-    $('#headerSub').textContent = p.role;
+    $('#headerSub').textContent = state.mode === 'opic'
+      ? `OPIc 엄격 코칭 · ${state.opicGrade === 'ALL' ? 'IM~AL' : state.opicGrade}`
+      : (state.mode === 'crisis'
+        ? `실전 돌발상황 · ${state.lang === 'en' ? '영어' : '일본어'}`
+        : (state.mode === 'tmi'
+          ? `세계 문화 TMI · ${state.tmiRegion === 'ALL' ? '전 세계' : (TMI_FLAG[state.tmiRegion] || '')}`
+          : p.role));
     $('#apiDot').classList.toggle('on', Boolean(config.hasApiKey));
+    const effectiveLang = state.mode === 'opic' ? 'en' : state.lang;
     document.querySelectorAll('#langSwitch .lang-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.lang === state.lang);
+      b.classList.toggle('active', b.dataset.lang === effectiveLang);
     });
     const inp = $('#chatInput');
     if (inp) {
-      inp.placeholder = state.lang === 'en'
-        ? '영어로 편하게 말해 보세요...'
-        : '일본어로 편하게 말해 보세요...';
+      inp.placeholder = state.mode === 'opic'
+        ? '영어로 OPIc 답변을 말해 보세요...'
+        : (state.mode === 'crisis'
+          ? (state.lang === 'en' ? '영어로 이 돌발상황에 대처해 보세요...' : '일본어로 이 돌발상황에 대처해 보세요...')
+          : (state.mode === 'tmi'
+            ? (state.lang === 'en' ? '이 문화 TMI에 대해 영어로 물어보거나 반응해 보세요...' : '이 문화 TMI에 대해 일본어로 물어보거나 반응해 보세요...')
+            : (state.lang === 'en' ? '영어로 편하게 말해 보세요...' : '일본어로 편하게 말해 보세요...')));
     }
+    renderDrawerState();
+  }
+
+  function renderDrawerState() {
+    document.querySelectorAll('#modeDrawer .mode-item').forEach((el) => {
+      const act = el.dataset.modeAction;
+      const isActive =
+        (state.mode === 'free' && act === 'free') ||
+        (state.mode === 'opic' && act === 'opic_coach') ||
+        (state.mode === 'crisis' && act === 'crisis') ||
+        (state.mode === 'tmi' && act === 'tmi');
+      el.classList.toggle('active', isActive);
+    });
+    document.querySelectorAll('#opicGradeChips .grade-chip').forEach((el) => {
+      el.classList.toggle('active', el.dataset.grade === (state.opicGrade || 'ALL'));
+    });
+    document.querySelectorAll('#tmiRegionChips .grade-chip').forEach((el) => {
+      el.classList.toggle('active', el.dataset.region === (state.tmiRegion || 'ALL'));
+    });
   }
 
   function renderPersonaBar() {
-    $('#personaBar').innerHTML = getPersonas().map((p) => `
-      <button class="persona-pill ${p.id === state.activePersonaId ? 'active' : ''}" data-persona="${p.id}" type="button">
-        ${escapeHtml(p.shortLabel || `${p.avatar} ${p.name}`)}
-      </button>
-    `).join('');
+    if (state.mode === 'opic') {
+      $('#personaBar').innerHTML = `
+        <button class="persona-pill active" data-mode-action="opic_random" type="button">🎲 다음 OPIc 기출 문제</button>
+        <button class="persona-pill" data-mode-action="free" type="button">💬 자유 대화로 돌아가기</button>
+      `;
+      return;
+    }
+    if (state.mode === 'crisis') {
+      $('#personaBar').innerHTML = `
+        <button class="persona-pill active" data-mode-action="crisis" type="button">⚡ 다음 돌발상황</button>
+        <button class="persona-pill" data-mode-action="free" type="button">💬 자유 대화로 돌아가기</button>
+      `;
+      return;
+    }
+    if (state.mode === 'tmi') {
+      $('#personaBar').innerHTML = `
+        <button class="persona-pill active" data-mode-action="tmi" type="button">🌍 다음 문화 TMI</button>
+        <button class="persona-pill" data-mode-action="free" type="button">💬 자유 대화로 돌아가기</button>
+      `;
+      return;
+    }
+    $('#personaBar').innerHTML = getPersonas().map((p) => {
+      const cleanName = (p.shortLabel || p.name).replace(/^[\p{Emoji}\uFE0F\u200D]+\s*/u, '');
+      const imgUrl = getAvatarImgUrl(p);
+      return `
+        <button class="persona-pill ${p.id === state.activePersonaId ? 'active' : ''}" data-persona="${p.id}" type="button">
+          ${imgUrl ? `<img class="pill-avatar" src="${escapeHtml(imgUrl)}" alt="" />` : ''}
+          <span>${escapeHtml(cleanName)}</span>
+        </button>
+      `;
+    }).join('');
   }
 
   function renderMessages() {
-    const p = getPersona();
-    const msgs = getMessages();
+    const p = getActivePersonaObj();
+    const convKey = getActiveConversationKey();
+    const msgs = getMessages(convKey, state.mode === 'opic' ? 'en' : state.lang);
     const container = $('#chatMessages');
 
     let html = msgs.map((m) => {
@@ -393,6 +751,7 @@
               ${showExample ? `
                 <div class="check-example">
                   <div class="check-jp">${escapeHtml(chk.naturalJp)}</div>
+                  ${chk.naturalIpa ? `<div class="check-ipa">${escapeHtml(chk.naturalIpa)}</div>` : ''}
                   ${chk.naturalReading ? `<div class="check-reading">${escapeHtml(chk.naturalReading)}</div>` : ''}
                   ${chk.naturalKo ? `<div class="check-ko">${escapeHtml(chk.naturalKo)}</div>` : ''}
                 </div>
@@ -424,12 +783,48 @@
         `;
       }
 
+      const crisisCardHtml = m.crisisCategory
+        ? (() => {
+            const cm = CRISIS_META[m.crisisCategory] || ['⚡', m.crisisCategory];
+            return `
+              <div class="crisis-card">
+                <img class="crisis-img" src="/assets/crisis/${escapeHtml(m.crisisCategory)}.jpg" alt="${escapeHtml(cm[1])}" />
+                <div class="crisis-fallback">
+                  <span class="crisis-fallback-emoji">${cm[0]}</span>
+                  <div>
+                    <div class="crisis-fallback-title">⚡ ${escapeHtml(cm[1])}</div>
+                    <div class="crisis-fallback-sub">실전 돌발상황 롤플레이</div>
+                  </div>
+                </div>
+                ${m.crisisMission ? `<div class="crisis-mission"><strong>미션</strong>${escapeHtml(m.crisisMission)}</div>` : ''}
+              </div>
+            `;
+          })()
+        : '';
+
+      const tmiCardHtml = m.tmiTitle
+        ? (() => {
+            const code = ['jp', 'us', 'eu', 'au', 'cn'].includes(m.tmiCode) ? m.tmiCode : 'world';
+            const flag = TMI_FLAG[code] || '🌍';
+            return `
+              <div class="tmi-card">
+                <img class="tmi-img" src="/assets/tmi/${escapeHtml(code)}.jpg" alt="${escapeHtml(m.tmiCountry || 'World')}" />
+                <div class="tmi-caption">${flag} ${escapeHtml(m.tmiCountry || '')} · ${escapeHtml(m.tmiTitle)}</div>
+              </div>
+            `;
+          })()
+        : '';
+
       return `
         <div class="msg ai">
           <div class="ai-row">
-            <div class="ai-avatar">${p.avatar}</div>
+            <div class="ai-avatar">${renderAvatarInner(p)}</div>
             <div class="ai-content">
+              ${m.metaTag ? `<div class="ai-meta-tag">${escapeHtml(m.metaTag)}</div>` : ''}
+              ${crisisCardHtml}
+              ${tmiCardHtml}
               <div class="ai-jp">${escapeHtml(m.jp)}</div>
+              ${state.showReading && m.ipa ? `<div class="ai-ipa">${escapeHtml(m.ipa)}</div>` : ''}
               ${state.showReading && m.reading ? `<div class="ai-reading">${escapeHtml(m.reading)}</div>` : ''}
               ${state.showMeaning && m.ko ? `<div class="ai-ko">${escapeHtml(m.ko)}</div>` : ''}
               <div class="ai-tools">
@@ -441,11 +836,11 @@
       `;
     }).join('');
 
-    if (sendingPersonaId === state.activePersonaId) {
+    if (sendingPersonaId === convKey) {
       html += `
         <div class="msg ai">
           <div class="ai-row">
-            <div class="ai-avatar">${p.avatar}</div>
+            <div class="ai-avatar">${renderAvatarInner(p)}</div>
             <div class="typing">입력 중...</div>
           </div>
         </div>
@@ -462,17 +857,18 @@
   function renderTopicChips() {
     const el = $('#topicChips');
     if (!el) return;
-    if (!state.showTopicChips || sendingPersonaId === state.activePersonaId) {
+    const convKey = getActiveConversationKey();
+    if (!state.showTopicChips || sendingPersonaId === convKey) {
       el.classList.add('hidden');
       el.innerHTML = '';
       return;
     }
-    const msgs = getMessages();
+    const msgs = getMessages(convKey, state.mode === 'opic' ? 'en' : state.lang);
     const lastAi = [...msgs].reverse().find((m) => m.role === 'ai');
-    const p = getPersona();
+    const p = getActivePersonaObj();
     const list = (lastAi && Array.isArray(lastAi.suggestions) && lastAi.suggestions.length > 0)
       ? lastAi.suggestions
-      : (Array.isArray(p.defaultOpening.suggestions) ? p.defaultOpening.suggestions : []);
+      : (msgs.length === 1 && !lastAi?.metaTag && Array.isArray(p.defaultOpening.suggestions) ? p.defaultOpening.suggestions : []);
 
     if (!list.length) {
       el.classList.add('hidden');
@@ -489,15 +885,18 @@
   async function executeChatTurn({ displayUserText, userMessage, audioBase64 = '', audioMimeType = '', restoreInputOnFail = false }) {
     if (sendingPersonaId) return;
 
-    const targetLang = state.lang;
-    const targetPersonaId = state.activePersonaId;
-    const targetPersona = getPersona(targetPersonaId, targetLang);
-    const msgs = getMessages(targetPersonaId, targetLang);
+    const targetMode = ['opic', 'crisis', 'tmi'].includes(state.mode) ? state.mode : 'free';
+    const targetLang = targetMode === 'opic' ? 'en' : state.lang;
+    const targetConvKey = getActiveConversationKey();
+    const targetPersona = getActivePersonaObj();
+    const msgs = getMessages(targetConvKey, targetLang);
+    const firstCrisisMsg = targetMode === 'crisis' ? msgs.find((m) => m.crisisCategory) : null;
+    const firstTmiMsg = targetMode === 'tmi' ? msgs.find((m) => m.tmiTitle) : null;
 
     if (!config.hasApiKey) {
       const cleaned = msgs.filter((m) => m.role !== 'notice');
       cleaned.push({ role: 'notice', userText: displayUserText });
-      state.conversations[targetPersonaId] = cleaned;
+      state.conversations[targetConvKey] = cleaned;
       if (restoreInputOnFail) $('#chatInput').value = userMessage;
       renderMessages();
       return;
@@ -507,7 +906,7 @@
     const userMsg = { role: 'user', text: displayUserText, check: null };
     msgs.push(userMsg);
 
-    sendingPersonaId = targetPersonaId;
+    sendingPersonaId = targetConvKey;
     if (audioBase64) {
       isTranscribing = true;
       updateMicButtons();
@@ -520,6 +919,7 @@
     try {
       const payload = {
         anonId: getAnonId(),
+        mode: targetMode,
         lang: targetLang,
         level: state.level || 'intermediate',
         includeReading: state.showReading !== false,
@@ -527,6 +927,8 @@
         apiKey: config.apiKey || '',
         model: config.model || VALID_MODELS[0],
         persona: targetPersona,
+        crisisContext: firstCrisisMsg ? { category: firstCrisisMsg.crisisCategory, missionKo: firstCrisisMsg.crisisMission } : null,
+        tmiContext: firstTmiMsg ? { countryKo: firstTmiMsg.tmiCountry, titleKo: firstTmiMsg.tmiTitle } : null,
         history: historySnapshot,
         userMessage
       };
@@ -557,13 +959,14 @@
       msgs.push({
         role: 'ai',
         jp: data.reply.jp,
+        ipa: data.reply.ipa || '',
         reading: data.reply.reading || '',
         ko: data.reply.ko || '',
         suggestions: Array.isArray(data.suggestions) ? data.suggestions : []
       });
       await saveState();
 
-      if (state.autoSpeak && state.activePersonaId === targetPersonaId) {
+      if (state.autoSpeak && getActiveConversationKey() === targetConvKey) {
         speak(data.reply.jp, targetPersona, targetLang);
       }
     } catch (err) {
@@ -685,55 +1088,6 @@
     });
   }
 
-  async function transcribeBlobWithGemini(blob, mimeType, existingPrefix) {
-    isTranscribing = true;
-    updateMicButtons();
-
-    try {
-      if (!blob || blob.size < 400) {
-        showToast('녹음된 소리가 너무 짧아요. 조금 더 크게 말해 주세요.');
-        return;
-      }
-      const audioBase64 = await blobToBase64(blob);
-      const msgs = getMessages();
-      const lastAi = [...msgs].reverse().find((m) => m.role === 'ai');
-
-      const resp = await fetch('/api/ai/transcribe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          apiKey: config.apiKey || '',
-          model: config.model || VALID_MODELS[0],
-          lang: state.lang,
-          mimeType: mimeType || blob.type || 'audio/webm',
-          audioBase64,
-          lastAiMessage: lastAi ? lastAi.jp : ''
-        })
-      });
-
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({}));
-        throw new Error(err.error || err.message || `음성 인식 오류 (${resp.status})`);
-      }
-
-      const data = await resp.json();
-      const transcript = String(data.transcript || '').trim();
-      if (!transcript) {
-        showToast('목소리가 잘 들리지 않았어요. 마이크에 가까이 대고 다시 말해 주세요.');
-        return;
-      }
-
-      const combined = existingPrefix ? `${existingPrefix} ${transcript}` : transcript;
-      $('#chatInput').value = combined;
-      $('#chatInput').focus();
-    } catch (err) {
-      showToast(err.message || 'AI 음성 인식에 실패했어요. 다시 시도해 주세요.');
-    } finally {
-      isTranscribing = false;
-      updateMicButtons();
-    }
-  }
-
   async function startGeminiAudioMic() {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -769,11 +1123,7 @@
         audioChunks = [];
         cleanupMediaStream();
         const blob = new Blob(chunksCopy, { type: actualMime });
-        if (state.voiceAutoSend) {
-          sendAudioMessage(blob, actualMime, prefixSnapshot);
-        } else {
-          transcribeBlobWithGemini(blob, actualMime, prefixSnapshot);
-        }
+        sendAudioMessage(blob, actualMime, prefixSnapshot);
       };
 
       micMode = 'gemini';
@@ -1046,8 +1396,103 @@
     showToast('설정을 내 브라우저에 저장했어요');
   }
 
+  function openDrawer() {
+    renderDrawerState();
+    $('#modeDrawer').classList.remove('hidden');
+  }
+
+  function closeDrawer() {
+    $('#modeDrawer').classList.add('hidden');
+  }
+
+  async function handleModeAction(action) {
+    stopAudio();
+    stopMic();
+    closeDrawer();
+
+    if (action === 'tmi') {
+      state.mode = 'tmi';
+      const convKey = `tmi_${state.lang}`;
+      const t = await pickFreshTmi(state.lang, state.tmiRegion);
+      state.conversations[convKey] = [t];
+      await saveState();
+      renderHeader();
+      renderPersonaBar();
+      renderMessages();
+      if (state.autoSpeak) speak(t.jp, TMI_PERSONA, state.lang);
+      showToast(`🌍 ${t.tmiCountry || '세계'} 문화 TMI 대화를 시작했어요!`);
+      return;
+    }
+
+    if (action === 'crisis') {
+      state.mode = 'crisis';
+      const convKey = `crisis_${state.lang}`;
+      const c = await pickFreshCrisis(state.lang);
+      state.conversations[convKey] = [c];
+      await saveState();
+      renderHeader();
+      renderPersonaBar();
+      renderMessages();
+      if (state.autoSpeak) speak(c.jp, CRISIS_PERSONA, state.lang);
+      showToast('⚡ 돌발상황 발생! 자연스럽게 대처해 보세요!');
+      return;
+    }
+
+    if (action === 'free') {
+      state.mode = 'free';
+      await saveState();
+      renderHeader();
+      renderPersonaBar();
+      renderMessages();
+      showToast('💬 자유 대화 모드로 전환했어요');
+      return;
+    }
+
+    if (action === 'random_topic') {
+      state.mode = 'free';
+      const convKey = state.activePersonaId;
+      state.conversations[convKey] = [await pickFreshOpening(convKey, state.lang)];
+      await saveState();
+      renderHeader();
+      renderPersonaBar();
+      renderMessages();
+      showToast('🎲 AI가 새로운 주제로 먼저 말을 걸었어요!');
+      return;
+    }
+
+    if (action === 'opic_coach') {
+      state.mode = 'opic';
+      state.lang = 'en';
+      await saveState();
+      renderHeader();
+      renderPersonaBar();
+      renderMessages();
+      showToast('🎯 OPIc 엄격 코칭 모드 시작!');
+      return;
+    }
+
+    if (action === 'opic_random') {
+      state.mode = 'opic';
+      state.lang = 'en';
+      const q = await pickFreshOpicQuestion(state.opicGrade);
+      state.conversations.opic_coach_eva = [q];
+      await saveState();
+      renderHeader();
+      renderPersonaBar();
+      renderMessages();
+      if (state.autoSpeak) speak(q.jp, OPIC_PERSONA, 'en');
+      showToast(`🎲 OPIc 실전 기출 출제 (${state.opicGrade === 'ALL' ? '전체' : state.opicGrade})`);
+    }
+  }
+
   // ---------- Events ----------
   function bind() {
+    $('#btnMenu').addEventListener('click', openDrawer);
+    $('#btnCloseDrawer').addEventListener('click', closeDrawer);
+    $('#modeDrawer').addEventListener('click', (e) => {
+      if (e.target === $('#modeDrawer')) closeDrawer();
+    });
+
     $('#btnSettings').addEventListener('click', openSettings);
     $('#btnCloseSettings').addEventListener('click', closeSettings);
     $('#btnSaveSettings').addEventListener('click', saveSettings);
@@ -1098,8 +1543,9 @@
       if (e.target === $('#settingsModal')) closeSettings();
     });
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && !$('#settingsModal').classList.contains('hidden')) {
-        closeSettings();
+      if (e.key === 'Escape') {
+        if (!$('#settingsModal').classList.contains('hidden')) closeSettings();
+        if (!$('#modeDrawer').classList.contains('hidden')) closeDrawer();
       }
     });
 
@@ -1110,15 +1556,36 @@
     $('#btnReset').addEventListener('click', async () => {
       stopAudio();
       stopMic();
-      if (sendingPersonaId === state.activePersonaId && chatAbortController) {
+      const convKey = getActiveConversationKey();
+      if (sendingPersonaId === convKey && chatAbortController) {
         try { chatAbortController.abort(); } catch (_) {}
         chatAbortController = null;
         sendingPersonaId = null;
       }
-      delete state.conversations[state.activePersonaId];
-      await saveState();
-      renderMessages();
-      showToast('새 대화를 시작했어요');
+      if (state.mode === 'opic') {
+        const q = await pickFreshOpicQuestion(state.opicGrade);
+        state.conversations.opic_coach_eva = [q];
+        await saveState();
+        renderMessages();
+        showToast('🎲 새로운 OPIc 기출 문제를 출제했어요');
+      } else if (state.mode === 'crisis') {
+        const c = await pickFreshCrisis(state.lang);
+        state.conversations[convKey] = [c];
+        await saveState();
+        renderMessages();
+        showToast('⚡ 새로운 돌발상황을 출제했어요');
+      } else if (state.mode === 'tmi') {
+        const t = await pickFreshTmi(state.lang, state.tmiRegion);
+        state.conversations[convKey] = [t];
+        await saveState();
+        renderMessages();
+        showToast('🌍 새로운 문화 TMI를 꺼냈어요');
+      } else {
+        state.conversations[convKey] = [buildDefaultOpening(convKey, state.lang)];
+        await saveState();
+        renderMessages();
+        showToast('새 대화를 시작했어요');
+      }
     });
 
     // Guard IME composition (Japanese Kanji conversion / Korean syllable composition)
@@ -1140,12 +1607,52 @@
     $('#btnMicStop').addEventListener('click', stopMic);
 
     document.body.addEventListener('click', async (e) => {
+      const gradeBtn = e.target.closest('#opicGradeChips .grade-chip');
+      if (gradeBtn) {
+        state.opicGrade = gradeBtn.dataset.grade || 'ALL';
+        await saveState();
+        renderHeader();
+        return;
+      }
+
+      const regionBtn = e.target.closest('#tmiRegionChips .grade-chip');
+      if (regionBtn) {
+        state.tmiRegion = regionBtn.dataset.region || 'ALL';
+        await saveState();
+        renderHeader();
+        return;
+      }
+
+      const modeBtn = e.target.closest('[data-mode-action]');
+      if (modeBtn) {
+        await handleModeAction(modeBtn.dataset.modeAction);
+        return;
+      }
+
       const langBtn = e.target.closest('#langSwitch .lang-btn');
       if (langBtn) {
         const nextLang = langBtn.dataset.lang === 'en' ? 'en' : 'ja';
-        if (nextLang !== state.lang) {
+        if (state.mode === 'crisis' || state.mode === 'tmi') {
+          if (nextLang !== state.lang) {
+            stopAudio();
+            stopMic();
+            state.lang = nextLang;
+            if (state.mode === 'crisis') {
+              state.conversations[`crisis_${nextLang}`] = [await pickFreshCrisis(nextLang)];
+            } else {
+              state.conversations[`tmi_${nextLang}`] = [await pickFreshTmi(nextLang, state.tmiRegion)];
+            }
+            await saveState();
+            renderHeader();
+            renderPersonaBar();
+            renderMessages();
+          }
+          return;
+        }
+        if (state.mode === 'opic' || nextLang !== state.lang) {
           stopAudio();
           stopMic();
+          state.mode = 'free';
           state.activePersonaByLang[state.lang] = state.activePersonaId;
           state.lang = nextLang;
           const list = getPersonas(nextLang);
@@ -1186,9 +1693,43 @@
 
       if (e.target.closest('.btn-open-settings')) { openSettings(); return; }
     });
+    // Delegated image fallback (replaces inline onerror for cleaner CSP & DOM)
+    document.addEventListener('error', (e) => {
+      const img = e.target;
+      if (img && img.tagName === 'IMG' && img.classList.contains('crisis-img')) {
+        img.style.display = 'none';
+        if (img.nextElementSibling && img.nextElementSibling.classList.contains('crisis-fallback')) {
+          img.nextElementSibling.style.display = 'flex';
+        }
+      }
+    }, true);
+  }
+
+  // ---------- Secret Entrance Gate (Click 'w' in siwol to unlock) ----------
+  function initSecretGate() {
+    const gate = $('#secretGate');
+    const triggerW = $('#secretW');
+    if (!gate || !triggerW) return;
+
+    try {
+      if (sessionStorage.getItem('haruka_gate_unlocked') === '1') {
+        gate.classList.add('hidden');
+        return;
+      }
+    } catch (_) {}
+
+    triggerW.addEventListener('click', () => {
+      try { sessionStorage.setItem('haruka_gate_unlocked', '1'); } catch (_) {}
+      gate.classList.add('opening');
+      setTimeout(() => {
+        gate.classList.add('hidden');
+      }, 880);
+    });
   }
 
   async function init() {
+    initSecretGate();
+    loadSeenTopics();
     bind();
     await loadAll();
     renderHeader();
