@@ -23,12 +23,19 @@
     avatarImg: '/assets/tmi/world.jpg',
     voicevoxSpeaker: 8,
     edgeVoice: 'ja-JP-NanamiNeural',
+    edgeVoiceByLang: { ja: 'ja-JP-NanamiNeural', en: 'en-US-EmmaNeural' },
+    edgePitchByLang: { ja: 4, en: 0 },
     edgePitch: 4,
     name: '세계 문화 TMI',
     role: '나라별 현지 문화 수다 · 500개',
     defaultOpening: {
       jp: '日本のコンビニのコピー機って、書類印刷だけじゃなくてライブチケット発券や住民票まで取れるんだよ！すごくない？',
       ko: '일본 편의점 복사기는 인쇄뿐 아니라 콘서트 티켓 발권이나 주민등록등본 발급까지 된대! 대단하지 않아?',
+      suggestions: []
+    },
+    defaultOpeningEn: {
+      jp: 'Did you know convenience store copiers in Japan can print concert tickets and official residence certificates too? Pretty wild, right?',
+      ko: '일본 편의점 복사기에서 콘서트 티켓이나 주민등록등본까지 뽑을 수 있다는 거 알고 있었어? 진짜 신기하지?',
       suggestions: []
     }
   };
@@ -57,12 +64,19 @@
     avatar: '⚡',
     voicevoxSpeaker: 11,
     edgeVoice: 'ja-JP-KeitaNeural',
+    edgeVoiceByLang: { ja: 'ja-JP-KeitaNeural', en: 'en-US-AndrewNeural' },
+    edgePitchByLang: { ja: 3, en: 0 },
     edgePitch: 3,
     name: '돌발상황 롤플레이',
     role: '실전 위기 대처 · 1,000개 상황',
     defaultOpening: {
       jp: 'あっ、すみません！水をこぼしてしまいました。',
       ko: '어머 죄송합니다! 물을 쏟아 버렸어요.',
+      suggestions: []
+    },
+    defaultOpeningEn: {
+      jp: "Oh, I'm so sorry! I accidentally spilled water on your table.",
+      ko: '어머, 정말 죄송합니다! 실수로 테이블에 물을 쏟았어요.',
       suggestions: []
     }
   };
@@ -179,13 +193,14 @@
 
   function buildDefaultOpening(personaId = state.activePersonaId, lang = state.lang) {
     const p = state.mode === 'opic' ? OPIC_PERSONA : (state.mode === 'crisis' ? CRISIS_PERSONA : (state.mode === 'tmi' ? TMI_PERSONA : getPersona(personaId, lang)));
+    const src = (lang === 'en' && p.defaultOpeningEn) ? p.defaultOpeningEn : p.defaultOpening;
     return {
       role: 'ai',
-      jp: p.defaultOpening.jp,
-      ipa: p.defaultOpening.ipa || '',
-      reading: p.defaultOpening.reading || '',
-      ko: p.defaultOpening.ko,
-      suggestions: Array.isArray(p.defaultOpening.suggestions) ? p.defaultOpening.suggestions : []
+      jp: src.jp,
+      ipa: src.ipa || '',
+      reading: src.reading || '',
+      ko: src.ko,
+      suggestions: Array.isArray(src.suggestions) ? src.suggestions : []
     };
   }
 
@@ -298,10 +313,11 @@
       en: 'en_friend_alex'
     },
     autoSpeak: true,
-    voiceAutoSend: false,
+    voiceAutoSend: true,
     useAiVoice: false,
     autoSpeakMigratedV2: true,
     voiceDefaultMigratedV3: true,
+    voiceAutoSendMigratedV4: true,
     showReading: true,
     showTopicChips: true,
     showMeaning: true,
@@ -371,6 +387,25 @@
     return list.find((p) => p.id === id) || list[0];
   }
 
+  function syncActivePersonaForLang(lang = state.lang) {
+    const list = getPersonas(lang);
+    if (!list.some((p) => p.id === state.activePersonaId)) {
+      const remembered = state.activePersonaByLang[lang];
+      state.activePersonaId = list.some((p) => p.id === remembered) ? remembered : list[0].id;
+    }
+    state.activePersonaByLang[lang] = state.activePersonaId;
+  }
+
+  function cancelInFlightChat() {
+    if (chatAbortController) {
+      try { chatAbortController.abort(); } catch (_) {}
+      chatAbortController = null;
+    }
+    sendingPersonaId = null;
+    isTranscribing = false;
+    updateMicButtons();
+  }
+
   function sanitizeLocalConversations(convs) {
     if (!convs || typeof convs !== 'object' || Array.isArray(convs)) return {};
     const out = {};
@@ -418,6 +453,7 @@
     if (state.mode === 'opic') return 'opic_coach_eva';
     if (state.mode === 'crisis') return `crisis_${state.lang}`;
     if (state.mode === 'tmi') return `tmi_${state.lang}`;
+    syncActivePersonaForLang(state.lang);
     return state.activePersonaId;
   }
 
@@ -455,29 +491,50 @@
     }
   }
 
+  function resolvePersonaVoice(targetPersona, targetLang) {
+    const byLangVoice = targetPersona?.edgeVoiceByLang?.[targetLang];
+    const defaultEdgeVoice = targetLang === 'en' ? 'en-US-AndrewNeural' : 'ja-JP-NanamiNeural';
+    const rawVoice = byLangVoice || targetPersona?.edgeVoice || '';
+    const edgeVoice = (rawVoice && (
+      (targetLang === 'en' && rawVoice.startsWith('en-')) ||
+      (targetLang === 'ja' && rawVoice.startsWith('ja-'))
+    )) ? rawVoice : defaultEdgeVoice;
+    const rawPitch = targetPersona?.edgePitchByLang?.[targetLang] ?? targetPersona?.edgePitch ?? 0;
+    const edgePitch = (edgeVoice === rawVoice && Number.isFinite(Number(rawPitch))) ? Number(rawPitch) : 0;
+    return { edgeVoice, edgePitch };
+  }
+
+  function buildTtsUrl(cleanText, personaOverride = null, langOverride = null) {
+    const rate = Math.min(1.6, Math.max(0.75, Number(config.speechRate) || 1.15));
+    const targetLang = langOverride || (state.mode === 'opic' ? 'en' : state.lang) || 'ja';
+    const targetPersona = personaOverride || getActivePersonaObj();
+    const speaker = targetPersona.voicevoxSpeaker ?? 2;
+    const { edgeVoice, edgePitch } = resolvePersonaVoice(targetPersona, targetLang);
+    return {
+      url: `/api/tts?lang=${targetLang}&text=${encodeURIComponent(cleanText)}&speaker=${speaker}&voice=${encodeURIComponent(edgeVoice)}&pitch=${edgePitch}&rate=${rate.toFixed(2)}`,
+      rate,
+      targetLang
+    };
+  }
+
+  function prefetchTts(text, personaOverride = null, langOverride = null) {
+    const clean = String(text || '').trim();
+    if (!clean) return;
+    const { url } = buildTtsUrl(clean, personaOverride, langOverride);
+    fetch(url).catch(() => {});
+  }
+
   async function speak(text, personaOverride = null, langOverride = null) {
     const clean = String(text || '').trim();
     if (!clean) return;
     stopAudio();
     const mySeq = speakSeq;
-    const rate = Math.min(1.6, Math.max(0.75, Number(config.speechRate) || 1.15));
-    const targetLang = langOverride || (state.mode === 'opic' ? 'en' : state.lang) || 'ja';
-    const targetPersona = personaOverride || getActivePersonaObj();
-    const speaker = targetPersona.voicevoxSpeaker ?? 2;
-    const defaultEdgeVoice = targetLang === 'en' ? 'en-US-AndrewNeural' : 'ja-JP-NanamiNeural';
-    const edgeVoice = (targetPersona.edgeVoice && (
-      (targetLang === 'en' && targetPersona.edgeVoice.startsWith('en-')) ||
-      (targetLang === 'ja' && targetPersona.edgeVoice.startsWith('ja-'))
-    )) ? targetPersona.edgeVoice : defaultEdgeVoice;
-    const edgePitch = Number.isFinite(Number(targetPersona.edgePitch)) ? Number(targetPersona.edgePitch) : 0;
+    const { url: ttsUrl, rate, targetLang } = buildTtsUrl(clean, personaOverride, langOverride);
     const controller = new AbortController();
     ttsAbortController = controller;
 
     try {
-      const resp = await fetch(
-        `/api/tts?lang=${targetLang}&text=${encodeURIComponent(clean)}&speaker=${speaker}&voice=${encodeURIComponent(edgeVoice)}&pitch=${edgePitch}&rate=${rate.toFixed(2)}`,
-        { signal: controller.signal }
-      );
+      const resp = await fetch(ttsUrl, { signal: controller.signal });
       if (mySeq !== speakSeq) return;
       if (!resp.ok) throw new Error('tts');
       const engine = resp.headers.get('X-TTS-Engine') || 'google';
@@ -553,12 +610,16 @@
         state.autoSpeakMigratedV2 = true;
       }
       if (localState.voiceDefaultMigratedV3) {
-        if (typeof localState.voiceAutoSend === 'boolean') state.voiceAutoSend = localState.voiceAutoSend;
         if (typeof localState.useAiVoice === 'boolean') state.useAiVoice = localState.useAiVoice;
       } else {
-        state.voiceAutoSend = false;
         state.useAiVoice = false;
         state.voiceDefaultMigratedV3 = true;
+      }
+      if (localState.voiceAutoSendMigratedV4) {
+        if (typeof localState.voiceAutoSend === 'boolean') state.voiceAutoSend = localState.voiceAutoSend;
+      } else {
+        state.voiceAutoSend = true;
+        state.voiceAutoSendMigratedV4 = true;
       }
       if (typeof localState.showReading === 'boolean') state.showReading = localState.showReading;
       if (typeof localState.showTopicChips === 'boolean') state.showTopicChips = localState.showTopicChips;
@@ -591,21 +652,6 @@
           config.hasApiKey = true;
         }
       }
-      if (!localState && !config.isCloud) {
-        const stRes = await fetch('/api/state');
-        if (stRes.ok) {
-          const srvSt = await stRes.json();
-          if (srvSt.activePersonaId && getPersonas('ja').some((p) => p.id === srvSt.activePersonaId)) {
-            state.activePersonaId = srvSt.activePersonaId;
-          }
-          if (typeof srvSt.autoSpeak === 'boolean') state.autoSpeak = srvSt.autoSpeak;
-          if (typeof srvSt.showMeaning === 'boolean') state.showMeaning = srvSt.showMeaning;
-          if (srvSt.conversations && typeof srvSt.conversations === 'object') {
-            state.conversations = sanitizeLocalConversations(srvSt.conversations);
-          }
-          writeLocalJson(LS_STATE_KEY, state);
-        }
-      }
     } catch (_) {}
   }
 
@@ -626,7 +672,7 @@
   function renderAvatarInner(p) {
     const url = getAvatarImgUrl(p);
     if (url) {
-      return `<img class="avatar-img" src="${escapeHtml(url)}" alt="${escapeHtml(p.name)}" />`;
+      return `<img class="avatar-img" src="${escapeHtml(url)}" alt="${escapeHtml(p.name)}" decoding="async" />`;
     }
     return escapeHtml(p.avatar || '💬');
   }
@@ -700,16 +746,18 @@
       `;
       return;
     }
-    $('#personaBar').innerHTML = getPersonas().map((p) => {
+    const starterBtn = `<button class="persona-pill starter-pill" data-mode-action="random_topic" type="button">🎲 선질문</button>`;
+    const personaBtns = getPersonas().map((p) => {
       const cleanName = (p.shortLabel || p.name).replace(/^[\p{Emoji}\uFE0F\u200D]+\s*/u, '');
       const imgUrl = getAvatarImgUrl(p);
       return `
         <button class="persona-pill ${p.id === state.activePersonaId ? 'active' : ''}" data-persona="${p.id}" type="button">
-          ${imgUrl ? `<img class="pill-avatar" src="${escapeHtml(imgUrl)}" alt="" />` : ''}
+          ${imgUrl ? `<img class="pill-avatar" src="${escapeHtml(imgUrl)}" alt="" decoding="async" />` : ''}
           <span>${escapeHtml(cleanName)}</span>
         </button>
       `;
     }).join('');
+    $('#personaBar').innerHTML = starterBtn + personaBtns;
   }
 
   function renderMessages() {
@@ -788,7 +836,7 @@
             const cm = CRISIS_META[m.crisisCategory] || ['⚡', m.crisisCategory];
             return `
               <div class="crisis-card">
-                <img class="crisis-img" src="/assets/crisis/${escapeHtml(m.crisisCategory)}.jpg" alt="${escapeHtml(cm[1])}" />
+                <img class="crisis-img" src="/assets/crisis/${escapeHtml(m.crisisCategory)}.jpg" alt="${escapeHtml(cm[1])}" decoding="async" />
                 <div class="crisis-fallback">
                   <span class="crisis-fallback-emoji">${cm[0]}</span>
                   <div>
@@ -808,7 +856,7 @@
             const flag = TMI_FLAG[code] || '🌍';
             return `
               <div class="tmi-card">
-                <img class="tmi-img" src="/assets/tmi/${escapeHtml(code)}.jpg" alt="${escapeHtml(m.tmiCountry || 'World')}" />
+                <img class="tmi-img" src="/assets/tmi/${escapeHtml(code)}.jpg" alt="${escapeHtml(m.tmiCountry || 'World')}" decoding="async" />
                 <div class="tmi-caption">${flag} ${escapeHtml(m.tmiCountry || '')} · ${escapeHtml(m.tmiTitle)}</div>
               </div>
             `;
@@ -995,7 +1043,7 @@
   async function sendMessage(text) {
     const trimmed = String(text || '').trim();
     if (!trimmed || sendingPersonaId) return;
-    if (userWantsRecording) stopMic();
+    if (userWantsRecording) stopMic({ silent: true });
     await executeChatTurn({
       displayUserText: trimmed,
       userMessage: trimmed,
@@ -1038,7 +1086,7 @@
     if (isTranscribing) {
       startBtn.disabled = true;
       startBtn.classList.remove('recording');
-      startBtn.textContent = '✨ 인식중...';
+      startBtn.textContent = '인식중...';
       stopBtn.disabled = true;
       return;
     }
@@ -1047,9 +1095,9 @@
     startBtn.classList.toggle('recording', userWantsRecording);
     if (userWantsRecording) {
       const elapsed = recordStartedAt ? Math.floor((Date.now() - recordStartedAt) / 1000) : 0;
-      startBtn.textContent = micMode === 'gemini' ? `🎙️ ${formatRecTime(elapsed)}` : '🎙️ 녹음중';
+      startBtn.textContent = micMode === 'gemini' ? formatRecTime(elapsed) : '녹음중';
     } else {
-      startBtn.textContent = '🎙️ 시작';
+      startBtn.textContent = '시작';
     }
     stopBtn.disabled = !userWantsRecording;
   }
@@ -1141,7 +1189,7 @@
         }
       }, 500);
 
-      showToast('🎙️ AI 고성능 녹음 시작! 다 말한 뒤 [⏹️ 끝]을 눌러 주세요.');
+      showToast('AI 정밀 녹음 시작! 다 말한 뒤 [끝]을 눌러 주세요.');
     } catch (err) {
       cleanupMediaStream();
       userWantsRecording = false;
@@ -1162,7 +1210,7 @@
 
     const rec = new SR();
     recognition = rec;
-    rec.lang = state.lang === 'en' ? 'en-US' : 'ja-JP';
+    rec.lang = (state.mode === 'opic' || state.lang === 'en') ? 'en-US' : 'ja-JP';
     rec.continuous = true;
     rec.interimResults = true;
     rec.maxAlternatives = 1;
@@ -1170,16 +1218,40 @@
     let sessionFinal = '';
 
     rec.onresult = (e) => {
-      let finals = '';
+      // Deduplicate Android Chrome's cumulative isFinal bug ("なんかなんかなんか 8時")
+      const finalParts = [];
       let interim = '';
       for (let i = 0; i < e.results.length; i++) {
         const res = e.results[i];
-        const txt = res[0] ? res[0].transcript : '';
-        if (res.isFinal) finals += txt;
-        else interim += txt;
+        const txt = (res[0] ? res[0].transcript : '').trim();
+        if (!txt) continue;
+        if (res.isFinal) {
+          const prev = finalParts.length ? finalParts[finalParts.length - 1] : '';
+          if (prev && txt === prev) {
+            continue;
+          } else if (prev && txt.startsWith(prev)) {
+            finalParts[finalParts.length - 1] = txt;
+          } else if (prev && prev.endsWith(txt)) {
+            continue;
+          } else {
+            finalParts.push(txt);
+          }
+        } else {
+          interim = txt;
+        }
       }
-      sessionFinal = finals;
-      micLiveText = (micConfirmedText + sessionFinal + interim).replace(/\s+/g, ' ').trimStart();
+      sessionFinal = finalParts.join(' ').trim();
+      const base = micConfirmedText.trim();
+      let combined = base;
+      if (sessionFinal) {
+        if (!combined) combined = sessionFinal;
+        else if (sessionFinal.startsWith(combined)) combined = sessionFinal;
+        else if (!combined.endsWith(sessionFinal)) combined = `${combined} ${sessionFinal}`;
+      }
+      if (interim && !combined.endsWith(interim)) {
+        combined = combined ? `${combined} ${interim}` : interim;
+      }
+      micLiveText = combined.replace(/\s+/g, ' ').trim();
       $('#chatInput').value = micLiveText;
     };
 
@@ -1201,7 +1273,10 @@
 
     rec.onend = () => {
       if (sessionFinal) {
-        micConfirmedText = (micConfirmedText + sessionFinal + ' ').replace(/\s+/g, ' ');
+        const base = micConfirmedText.trim();
+        if (!base) micConfirmedText = `${sessionFinal} `;
+        else if (sessionFinal.startsWith(base)) micConfirmedText = `${sessionFinal} `;
+        else if (!base.endsWith(sessionFinal)) micConfirmedText = `${base} ${sessionFinal} `;
         sessionFinal = '';
       }
       if (recognition === rec) recognition = null;
@@ -1212,9 +1287,6 @@
           if (userWantsRecording) launchRecognitionSession();
         }, 120);
       } else {
-        const finalVal = (micLiveText || micConfirmedText).trim();
-        if (finalVal) $('#chatInput').value = finalVal;
-        $('#chatInput').focus();
         updateMicButtons();
       }
     };
@@ -1263,18 +1335,37 @@
     recordStartedAt = Date.now();
     updateMicButtons();
     launchRecognitionSession();
-    showToast('🎙️ 녹음 시작! 말하는 대로 바로 입력돼요. 끝나면 [⏹️ 끝]을 눌러 주세요.');
+    showToast('녹음 시작! 말하는 대로 바로 입력돼요. 끝나면 [끝]을 눌러 주세요.');
   }
 
-  function stopMic() {
+  let pendingWebSpeechStopFlush = null;
+
+  function stopMic(opts = {}) {
+    const silent = Boolean(opts && opts.silent === true);
     clearTimeout(micRestartTimer);
     clearInterval(recordTimerInterval);
     recordTimerInterval = null;
 
+    if (pendingWebSpeechStopFlush) {
+      const fn = pendingWebSpeechStopFlush;
+      pendingWebSpeechStopFlush = null;
+      fn(silent);
+      return;
+    }
+
     if (micMode === 'gemini') {
       userWantsRecording = false;
       micMode = 'none';
-      if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+      if (silent) {
+        audioChunks = [];
+        if (mediaRecorder) {
+          mediaRecorder.onstop = null;
+          if (mediaRecorder.state !== 'inactive') {
+            try { mediaRecorder.stop(); } catch (_) {}
+          }
+        }
+        cleanupMediaStream();
+      } else if (mediaRecorder && mediaRecorder.state !== 'inactive') {
         try { mediaRecorder.stop(); } catch (_) { cleanupMediaStream(); }
       } else {
         cleanupMediaStream();
@@ -1287,18 +1378,83 @@
     userWantsRecording = false;
     micMode = 'none';
     updateMicButtons();
-    if (recognition) {
-      try { recognition.stop(); } catch (_) {}
-    }
-    const finalVal = ($('#chatInput').value || micLiveText || micConfirmedText).trim();
-    if (finalVal) {
-      $('#chatInput').value = finalVal;
-      if (state.voiceAutoSend) {
-        sendMessage(finalVal);
-        return;
+    $('#chatInput').blur();
+
+    const activeRec = recognition;
+    let flushed = false;
+    const flushFinalTranscript = (forceSilent = silent) => {
+      if (flushed) return;
+      flushed = true;
+      pendingWebSpeechStopFlush = null;
+      const finalVal = ($('#chatInput').value || micLiveText || micConfirmedText).trim();
+      micConfirmedText = '';
+      micLiveText = '';
+      if (!forceSilent && finalVal) {
+        if (state.voiceAutoSend) {
+          sendMessage(finalVal);
+          return;
+        }
+        $('#chatInput').value = finalVal;
       }
+    };
+
+    if (activeRec && !silent) {
+      pendingWebSpeechStopFlush = flushFinalTranscript;
+      const flushTimer = setTimeout(() => flushFinalTranscript(false), 140);
+      activeRec.addEventListener('end', () => {
+        clearTimeout(flushTimer);
+        flushFinalTranscript(false);
+      }, { once: true });
+      try { activeRec.stop(); } catch (_) {
+        clearTimeout(flushTimer);
+        flushFinalTranscript(false);
+      }
+      return;
     }
-    $('#chatInput').focus();
+
+    if (activeRec) {
+      try { activeRec.abort(); } catch (_) {}
+      if (recognition === activeRec) recognition = null;
+    }
+    flushFinalTranscript(true);
+  }
+
+  // ---------- LinkedIn-Style Partner Profile Modal ----------
+  function openProfileModal() {
+    const p = getActivePersonaObj();
+    $('#profileAvatar').innerHTML = renderAvatarInner(p);
+    $('#profileName').textContent = p.name || '';
+    $('#profileRole').textContent = p.role || '';
+
+    const effectiveLang = state.mode === 'opic' ? 'en' : state.lang;
+    const langTag = effectiveLang === 'en' ? '영어 회화' : '일본어 회화';
+    const { edgeVoice } = resolvePersonaVoice(p, effectiveLang);
+    const voiceName = edgeVoice.replace(/^(ja-JP|en-US|en-GB|en-AU)-/, '').replace(/MultilingualNeural|Neural/, '');
+    const accentTag = edgeVoice.startsWith('en-GB')
+      ? '영국 런던 발음'
+      : (edgeVoice.startsWith('en-AU') ? '호주 발음' : (effectiveLang === 'en' ? '미국 발음' : '네이티브 성우'));
+    $('#profileBadges').innerHTML = `
+      <span class="profile-badge">${escapeHtml(langTag)}</span>
+      <span class="profile-badge">${escapeHtml(accentTag)}${voiceName ? ` · ${escapeHtml(voiceName)}` : ''}</span>
+    `;
+
+    $('#profilePrompt').textContent = p.prompt || (
+      state.mode === 'opic'
+        ? 'ACTFL OPIc 기준(시제 일관성·필러·구체성·어휘력)으로 IM~AL 등급을 엄격하게 코칭하는 전담 평가관입니다.'
+        : (state.mode === 'crisis'
+          ? '32종 1,000개 실제 해외 돌발상황 속 상대방 역할을 리얼하게 연기하며 실전 대처력을 훈련합니다.'
+          : '일본·미국·유럽·호주·중국 500개 현지 문화 TMI로 자연스럽게 수다를 이어가는 파트너입니다.')
+    );
+    $('#profileStyle').textContent = p.speechStyle || (
+      state.mode === 'opic'
+        ? '실제 OPIc 시험관 톤 · 답변 직후 예상 등급과 AL 업그레이드 예문 제시'
+        : '상황에 맞는 자연스러운 현지 원어민 구어체'
+    );
+    $('#profileModal').classList.remove('hidden');
+  }
+
+  function closeProfileModal() {
+    $('#profileModal').classList.add('hidden');
   }
 
   // ---------- Settings ----------
@@ -1360,6 +1516,7 @@
     if (tc) state.showTopicChips = tc.checked;
     state.autoSpeakMigratedV2 = true;
     state.voiceDefaultMigratedV3 = true;
+    state.voiceAutoSendMigratedV4 = true;
     state.showMeaning = $('#toggleMeaning').checked;
     await saveState();
 
@@ -1405,9 +1562,18 @@
     $('#modeDrawer').classList.add('hidden');
   }
 
+  function prefetchActiveOpening() {
+    const effectiveLang = state.mode === 'opic' ? 'en' : state.lang;
+    const p = getActivePersonaObj();
+    const msgs = getMessages(getActiveConversationKey(), effectiveLang);
+    const lastAi = [...msgs].reverse().find((m) => m.role === 'ai');
+    if (lastAi?.jp) prefetchTts(lastAi.jp, p, effectiveLang);
+  }
+
   async function handleModeAction(action) {
     stopAudio();
-    stopMic();
+    stopMic({ silent: true });
+    cancelInFlightChat();
     closeDrawer();
 
     if (action === 'tmi') {
@@ -1420,6 +1586,7 @@
       renderPersonaBar();
       renderMessages();
       if (state.autoSpeak) speak(t.jp, TMI_PERSONA, state.lang);
+      else prefetchTts(t.jp, TMI_PERSONA, state.lang);
       showToast(`🌍 ${t.tmiCountry || '세계'} 문화 TMI 대화를 시작했어요!`);
       return;
     }
@@ -1434,46 +1601,52 @@
       renderPersonaBar();
       renderMessages();
       if (state.autoSpeak) speak(c.jp, CRISIS_PERSONA, state.lang);
+      else prefetchTts(c.jp, CRISIS_PERSONA, state.lang);
       showToast('⚡ 돌발상황 발생! 자연스럽게 대처해 보세요!');
       return;
     }
 
     if (action === 'free') {
       state.mode = 'free';
+      syncActivePersonaForLang(state.lang);
       await saveState();
       renderHeader();
       renderPersonaBar();
       renderMessages();
+      prefetchActiveOpening();
       showToast('💬 자유 대화 모드로 전환했어요');
       return;
     }
 
     if (action === 'random_topic') {
       state.mode = 'free';
+      syncActivePersonaForLang(state.lang);
       const convKey = state.activePersonaId;
-      state.conversations[convKey] = [await pickFreshOpening(convKey, state.lang)];
+      const opening = await pickFreshOpening(convKey, state.lang);
+      state.conversations[convKey] = [opening];
       await saveState();
       renderHeader();
       renderPersonaBar();
       renderMessages();
+      if (state.autoSpeak) speak(opening.jp, getActivePersonaObj(), state.lang);
+      else prefetchTts(opening.jp, getActivePersonaObj(), state.lang);
       showToast('🎲 AI가 새로운 주제로 먼저 말을 걸었어요!');
       return;
     }
 
     if (action === 'opic_coach') {
       state.mode = 'opic';
-      state.lang = 'en';
       await saveState();
       renderHeader();
       renderPersonaBar();
       renderMessages();
+      prefetchActiveOpening();
       showToast('🎯 OPIc 엄격 코칭 모드 시작!');
       return;
     }
 
     if (action === 'opic_random') {
       state.mode = 'opic';
-      state.lang = 'en';
       const q = await pickFreshOpicQuestion(state.opicGrade);
       state.conversations.opic_coach_eva = [q];
       await saveState();
@@ -1481,6 +1654,7 @@
       renderPersonaBar();
       renderMessages();
       if (state.autoSpeak) speak(q.jp, OPIC_PERSONA, 'en');
+      else prefetchTts(q.jp, OPIC_PERSONA, 'en');
       showToast(`🎲 OPIc 실전 기출 출제 (${state.opicGrade === 'ALL' ? '전체' : state.opicGrade})`);
     }
   }
@@ -1491,6 +1665,21 @@
     $('#btnCloseDrawer').addEventListener('click', closeDrawer);
     $('#modeDrawer').addEventListener('click', (e) => {
       if (e.target === $('#modeDrawer')) closeDrawer();
+    });
+
+    $('#btnPartnerProfile').addEventListener('click', openProfileModal);
+    $('#btnCloseProfile').addEventListener('click', closeProfileModal);
+    $('#profileModal').addEventListener('click', (e) => {
+      if (e.target === $('#profileModal')) closeProfileModal();
+    });
+    $('#btnProfileVoice').addEventListener('click', () => {
+      const effectiveLang = state.mode === 'opic' ? 'en' : state.lang;
+      const p = getActivePersonaObj();
+      const msgs = getMessages(getActiveConversationKey(), effectiveLang);
+      const lastAi = [...msgs].reverse().find((m) => m.role === 'ai');
+      const fallbackSrc = (effectiveLang === 'en' && p.defaultOpeningEn) ? p.defaultOpeningEn : p.defaultOpening;
+      const sampleText = lastAi?.jp || fallbackSrc?.jp || '';
+      if (sampleText) speak(sampleText, p, effectiveLang);
     });
 
     $('#btnSettings').addEventListener('click', openSettings);
@@ -1546,6 +1735,7 @@
       if (e.key === 'Escape') {
         if (!$('#settingsModal').classList.contains('hidden')) closeSettings();
         if (!$('#modeDrawer').classList.contains('hidden')) closeDrawer();
+        if (!$('#profileModal').classList.contains('hidden')) closeProfileModal();
       }
     });
 
@@ -1555,35 +1745,39 @@
 
     $('#btnReset').addEventListener('click', async () => {
       stopAudio();
-      stopMic();
+      stopMic({ silent: true });
+      cancelInFlightChat();
       const convKey = getActiveConversationKey();
-      if (sendingPersonaId === convKey && chatAbortController) {
-        try { chatAbortController.abort(); } catch (_) {}
-        chatAbortController = null;
-        sendingPersonaId = null;
-      }
       if (state.mode === 'opic') {
         const q = await pickFreshOpicQuestion(state.opicGrade);
         state.conversations.opic_coach_eva = [q];
         await saveState();
         renderMessages();
+        if (state.autoSpeak) speak(q.jp, OPIC_PERSONA, 'en');
+        else prefetchTts(q.jp, OPIC_PERSONA, 'en');
         showToast('🎲 새로운 OPIc 기출 문제를 출제했어요');
       } else if (state.mode === 'crisis') {
         const c = await pickFreshCrisis(state.lang);
         state.conversations[convKey] = [c];
         await saveState();
         renderMessages();
+        if (state.autoSpeak) speak(c.jp, CRISIS_PERSONA, state.lang);
+        else prefetchTts(c.jp, CRISIS_PERSONA, state.lang);
         showToast('⚡ 새로운 돌발상황을 출제했어요');
       } else if (state.mode === 'tmi') {
         const t = await pickFreshTmi(state.lang, state.tmiRegion);
         state.conversations[convKey] = [t];
         await saveState();
         renderMessages();
+        if (state.autoSpeak) speak(t.jp, TMI_PERSONA, state.lang);
+        else prefetchTts(t.jp, TMI_PERSONA, state.lang);
         showToast('🌍 새로운 문화 TMI를 꺼냈어요');
       } else {
-        state.conversations[convKey] = [buildDefaultOpening(convKey, state.lang)];
+        const opening = buildDefaultOpening(convKey, state.lang);
+        state.conversations[convKey] = [opening];
         await saveState();
         renderMessages();
+        prefetchTts(opening.jp, getActivePersonaObj(), state.lang);
         showToast('새 대화를 시작했어요');
       }
     });
@@ -1604,7 +1798,7 @@
       sendMessage(chatInput.value);
     });
     $('#btnMicStart').addEventListener('click', startMic);
-    $('#btnMicStop').addEventListener('click', stopMic);
+    $('#btnMicStop').addEventListener('click', () => stopMic({ silent: false }));
 
     document.body.addEventListener('click', async (e) => {
       const gradeBtn = e.target.closest('#opicGradeChips .grade-chip');
@@ -1635,33 +1829,47 @@
         if (state.mode === 'crisis' || state.mode === 'tmi') {
           if (nextLang !== state.lang) {
             stopAudio();
-            stopMic();
+            stopMic({ silent: true });
+            cancelInFlightChat();
             state.lang = nextLang;
+            let nextItem;
+            let modePersona;
             if (state.mode === 'crisis') {
-              state.conversations[`crisis_${nextLang}`] = [await pickFreshCrisis(nextLang)];
+              nextItem = await pickFreshCrisis(nextLang);
+              modePersona = CRISIS_PERSONA;
+              state.conversations[`crisis_${nextLang}`] = [nextItem];
             } else {
-              state.conversations[`tmi_${nextLang}`] = [await pickFreshTmi(nextLang, state.tmiRegion)];
+              nextItem = await pickFreshTmi(nextLang, state.tmiRegion);
+              modePersona = TMI_PERSONA;
+              state.conversations[`tmi_${nextLang}`] = [nextItem];
             }
             await saveState();
             renderHeader();
             renderPersonaBar();
             renderMessages();
+            if (state.autoSpeak) speak(nextItem.jp, modePersona, nextLang);
+            else prefetchTts(nextItem.jp, modePersona, nextLang);
           }
           return;
         }
         if (state.mode === 'opic' || nextLang !== state.lang) {
           stopAudio();
-          stopMic();
+          stopMic({ silent: true });
+          cancelInFlightChat();
+          if (state.mode === 'free') {
+            state.activePersonaByLang[state.lang] = state.activePersonaId;
+          }
           state.mode = 'free';
-          state.activePersonaByLang[state.lang] = state.activePersonaId;
           state.lang = nextLang;
           const list = getPersonas(nextLang);
           const remembered = state.activePersonaByLang[nextLang];
           state.activePersonaId = list.some((p) => p.id === remembered) ? remembered : list[0].id;
+          state.activePersonaByLang[nextLang] = state.activePersonaId;
           await saveState();
           renderHeader();
           renderPersonaBar();
           renderMessages();
+          prefetchActiveOpening();
         }
         return;
       }
@@ -1671,13 +1879,15 @@
         const nextId = pBtn.dataset.persona;
         if (nextId && nextId !== state.activePersonaId) {
           stopAudio();
-          stopMic();
+          stopMic({ silent: true });
+          cancelInFlightChat();
           state.activePersonaId = nextId;
           state.activePersonaByLang[state.lang] = nextId;
           await saveState();
           renderHeader();
           renderPersonaBar();
           renderMessages();
+          prefetchActiveOpening();
         }
         return;
       }
@@ -1705,36 +1915,15 @@
     }, true);
   }
 
-  // ---------- Secret Entrance Gate (Click 'w' in siwol to unlock) ----------
-  function initSecretGate() {
-    const gate = $('#secretGate');
-    const triggerW = $('#secretW');
-    if (!gate || !triggerW) return;
-
-    try {
-      if (sessionStorage.getItem('haruka_gate_unlocked') === '1') {
-        gate.classList.add('hidden');
-        return;
-      }
-    } catch (_) {}
-
-    triggerW.addEventListener('click', () => {
-      try { sessionStorage.setItem('haruka_gate_unlocked', '1'); } catch (_) {}
-      gate.classList.add('opening');
-      setTimeout(() => {
-        gate.classList.add('hidden');
-      }, 880);
-    });
-  }
-
   async function init() {
-    initSecretGate();
     loadSeenTopics();
     bind();
     await loadAll();
+    syncActivePersonaForLang(state.lang);
     renderHeader();
     renderPersonaBar();
     renderMessages();
+    prefetchActiveOpening();
   }
 
   init();

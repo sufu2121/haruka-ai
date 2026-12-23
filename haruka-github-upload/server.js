@@ -1,4 +1,5 @@
 const http = require('http');
+const https = require('https');
 const tls = require('tls');
 const fs = require('fs');
 const path = require('path');
@@ -12,7 +13,6 @@ const IS_CLOUD = Boolean(process.env.RENDER || process.env.RAILWAY_ENVIRONMENT |
 const ROOT_DIR = __dirname;
 const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
 const DATA_DIR = path.join(ROOT_DIR, 'data');
-const PROGRESS_FILE = path.join(DATA_DIR, 'progress.json');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const ANALYTICS_FILE = path.join(DATA_DIR, 'analytics.jsonl');
 
@@ -40,14 +40,6 @@ const ALLOWED_AUDIO_MIMES = new Set([
 ]);
 
 const DEFAULT_VOICEVOX_URL = 'http://127.0.0.1:50021';
-
-const DEFAULT_STATE = {
-  activePersonaId: 'friend_ren',
-  autoSpeak: true,
-  voiceAutoSend: true,
-  showMeaning: true,
-  conversations: {}
-};
 
 const DEFAULT_CONFIG = {
   apiKey: '',
@@ -478,37 +470,88 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function requestBuffer(targetUrl, options = {}) {
+const KEEP_ALIVE_HTTP_AGENT = new http.Agent({ keepAlive: true, maxSockets: 16, keepAliveMsecs: 30000 });
+const KEEP_ALIVE_HTTPS_AGENT = new https.Agent({ keepAlive: true, maxSockets: 32, keepAliveMsecs: 30000 });
+
+function requestBuffer(targetUrl, options = {}, redirectDepth = 0) {
   const timeoutMs = options.timeout || 12000;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error('Request timed out')), timeoutMs);
-
-  try {
-    const headers = { ...(options.headers || {}) };
-    delete headers['Content-Length'];
-    delete headers['content-length'];
-
-    const resp = await fetch(targetUrl, {
-      method: options.method || 'GET',
-      headers,
-      body: options.body || undefined,
-      redirect: 'follow',
-      signal: controller.signal
-    });
-    const arrayBuf = await resp.arrayBuffer();
-    return {
-      statusCode: resp.status,
-      headers: Object.fromEntries(resp.headers.entries()),
-      buffer: Buffer.from(arrayBuf)
-    };
-  } catch (err) {
-    if (err?.name === 'AbortError' || /aborted|timed out/i.test(String(err?.message))) {
-      throw new Error('Request timed out');
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(targetUrl);
+    } catch (e) {
+      return reject(e);
     }
-    throw err;
-  } finally {
-    clearTimeout(timer);
-  }
+    const isHttps = parsed.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const headers = { ...(options.headers || {}) };
+    const bodyBuf = options.body
+      ? (Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body), 'utf8'))
+      : null;
+    if (bodyBuf) {
+      headers['Content-Length'] = bodyBuf.length;
+    } else {
+      delete headers['Content-Length'];
+      delete headers['content-length'];
+    }
+
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const req = transport.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || (isHttps ? 443 : 80),
+        path: `${parsed.pathname}${parsed.search}`,
+        method: options.method || 'GET',
+        headers,
+        agent: isHttps ? KEEP_ALIVE_HTTPS_AGENT : KEEP_ALIVE_HTTP_AGENT
+      },
+      (res) => {
+        const status = res.statusCode || 0;
+        if ([301, 302, 303, 307, 308].includes(status) && res.headers.location && redirectDepth < 3) {
+          res.resume();
+          const nextUrl = new URL(res.headers.location, parsed).toString();
+          const nextOpts = status === 303 ? { ...options, method: 'GET', body: undefined } : options;
+          requestBuffer(nextUrl, nextOpts, redirectDepth + 1).then((v) => finish(null, v), (e) => finish(e));
+          return;
+        }
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          finish(null, {
+            statusCode: status,
+            headers: res.headers,
+            buffer: Buffer.concat(chunks)
+          });
+        });
+        res.on('error', (err) => finish(err));
+      }
+    );
+
+    const timer = setTimeout(() => {
+      try { req.destroy(new Error('Request timed out')); } catch (_) {}
+      finish(new Error('Request timed out'));
+    }, timeoutMs);
+
+    req.on('error', (err) => {
+      if (/aborted|timed out/i.test(String(err?.message))) {
+        finish(new Error('Request timed out'));
+      } else {
+        finish(err);
+      }
+    });
+
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
 }
 
 // ---------- VOICEVOX & Parallel Cached TTS Engine ----------
@@ -659,6 +702,10 @@ const ALLOWED_EDGE_VOICES = new Set([
   'en-AU-NatashaNeural'
 ]);
 let edgeClockSkewSec = 0;
+const edgeCircuit = { consecutiveAuthFails: 0, openUntil: 0 };
+const EDGE_POOL_MAX_IDLE = 3;
+const EDGE_IDLE_TTL_MS = 25000;
+const edgeIdleSockets = [];
 
 function generateEdgeSecMsGec() {
   let ticks = Math.floor(Date.now() / 1000) + edgeClockSkewSec + 11644473600;
@@ -667,25 +714,28 @@ function generateEdgeSecMsGec() {
   return crypto.createHash('sha256').update(`${ticks100ns}${EDGE_TTS_TOKEN}`).digest('hex').toUpperCase();
 }
 
-function writeWsTextFrame(sock, text) {
-  const payload = Buffer.from(text, 'utf8');
+function writeWsFrame(sock, opcode, payloadBuf) {
   const mask = crypto.randomBytes(4);
   let header;
-  if (payload.length < 126) {
+  if (payloadBuf.length < 126) {
     header = Buffer.alloc(6);
-    header[0] = 0x81;
-    header[1] = 0x80 | payload.length;
+    header[0] = 0x80 | opcode;
+    header[1] = 0x80 | payloadBuf.length;
     mask.copy(header, 2);
   } else {
     header = Buffer.alloc(8);
-    header[0] = 0x81;
+    header[0] = 0x80 | opcode;
     header[1] = 0x80 | 126;
-    header.writeUInt16BE(payload.length, 2);
+    header.writeUInt16BE(payloadBuf.length, 2);
     mask.copy(header, 4);
   }
-  const masked = Buffer.alloc(payload.length);
-  for (let i = 0; i < payload.length; i++) masked[i] = payload[i] ^ mask[i & 3];
+  const masked = Buffer.alloc(payloadBuf.length);
+  for (let i = 0; i < payloadBuf.length; i++) masked[i] = payloadBuf[i] ^ mask[i & 3];
   sock.write(Buffer.concat([header, masked]));
+}
+
+function writeWsTextFrame(sock, text) {
+  writeWsFrame(sock, 0x01, Buffer.from(text, 'utf8'));
 }
 
 function escapeXml(str) {
@@ -697,7 +747,8 @@ function escapeXml(str) {
     .replace(/'/g, '&apos;');
 }
 
-function synthesizeEdgeNeuralOnce(text, voice, rate, pitchHz = 0) {
+// Persistent Keep-Alive Edge WebSocket Connection (reuses TLS + WS upgrade across turns!)
+function createEdgeWsConnection() {
   return new Promise((resolve, reject) => {
     const connId = crypto.randomBytes(16).toString('hex');
     const gec = generateEdgeSecMsGec();
@@ -708,21 +759,91 @@ function synthesizeEdgeNeuralOnce(text, voice, rate, pitchHz = 0) {
       port: 443,
       servername: 'api.msedgeservices.com'
     });
+    sock.setNoDelay(true);
 
-    let settled = false;
-    const finish = (err, data) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try { sock.destroy(); } catch (_) {}
-      if (err) reject(err);
-      else resolve(data);
+    const conn = {
+      sock,
+      buf: Buffer.alloc(0),
+      alive: false,
+      idleTimer: null,
+      activeTurn: null,
+      destroy() {
+        this.alive = false;
+        if (this.idleTimer) {
+          clearTimeout(this.idleTimer);
+          this.idleTimer = null;
+        }
+        try { this.sock.destroy(); } catch (_) {}
+      }
     };
 
-    const timer = setTimeout(() => finish(new Error('Edge TTS timeout')), 6500);
-    let handshakeDone = false;
-    let buf = Buffer.alloc(0);
-    const audioChunks = [];
+    let handshakeSettled = false;
+    const hsTimer = setTimeout(() => {
+      if (!handshakeSettled) {
+        handshakeSettled = true;
+        conn.destroy();
+        reject(new Error('Edge WS handshake timeout'));
+      }
+    }, 4500);
+
+    function drainFrames() {
+      while (conn.buf.length >= 2) {
+        const opcode = conn.buf[0] & 0x0f;
+        let len = conn.buf[1] & 0x7f;
+        let offset = 2;
+        if (len === 126) {
+          if (conn.buf.length < 4) break;
+          len = conn.buf.readUInt16BE(2);
+          offset = 4;
+        } else if (len === 127) {
+          if (conn.buf.length < 10) break;
+          len = Number(conn.buf.readBigUInt64BE(2));
+          offset = 10;
+        }
+        if (conn.buf.length < offset + len) break;
+        const payload = conn.buf.slice(offset, offset + len);
+        conn.buf = conn.buf.slice(offset + len);
+
+        if (opcode === 0x09) {
+          // Respond to server Ping with masked Pong so idle socket stays healthy
+          try { writeWsFrame(conn.sock, 0x0a, payload); } catch (_) {}
+          continue;
+        }
+        if (opcode === 0x08) {
+          conn.alive = false;
+          const turn = conn.activeTurn;
+          if (turn) {
+            conn.activeTurn = null;
+            const merged = Buffer.concat(turn.audioChunks);
+            if (merged.length >= 200) turn.finish(null, merged, false);
+            else turn.finish(new Error('Edge TTS closed early'), null, false);
+          }
+          conn.destroy();
+          return;
+        }
+        const turn = conn.activeTurn;
+        if (!turn) continue;
+
+        if (opcode === 0x01) {
+          const txt = payload.toString('utf8');
+          if (txt.includes('Path:turn.end')) {
+            conn.activeTurn = null;
+            const merged = Buffer.concat(turn.audioChunks);
+            if (merged.length < 200) {
+              turn.finish(new Error('Edge TTS empty audio'), null, true);
+            } else {
+              turn.finish(null, merged, true);
+            }
+          }
+        } else if (opcode === 0x02) {
+          if (payload.length >= 2) {
+            const hLen = payload.readUInt16BE(0);
+            const audio = payload.slice(2 + hLen);
+            if (audio.length > 0) turn.audioChunks.push(audio);
+          }
+        }
+      }
+    }
 
     sock.on('secureConnect', () => {
       const muid = crypto.randomBytes(16).toString('hex').toUpperCase();
@@ -742,99 +863,201 @@ function synthesizeEdgeNeuralOnce(text, voice, rate, pitchHz = 0) {
     });
 
     sock.on('data', (chunk) => {
-      buf = Buffer.concat([buf, chunk]);
-      if (!handshakeDone) {
-        const idx = buf.indexOf('\r\n\r\n');
+      conn.buf = Buffer.concat([conn.buf, chunk]);
+      if (!conn.alive) {
+        const idx = conn.buf.indexOf('\r\n\r\n');
         if (idx === -1) return;
-        const head = buf.slice(0, idx).toString('utf8');
-        buf = buf.slice(idx + 4);
+        const head = conn.buf.slice(0, idx).toString('utf8');
+        conn.buf = conn.buf.slice(idx + 4);
+        clearTimeout(hsTimer);
         if (!head.startsWith('HTTP/1.1 101')) {
+          const statusLine = head.split('\r\n')[0] || '';
           const dateMatch = head.match(/^Date:\s*(.+)$/mi);
           if (dateMatch) {
             const srvMs = Date.parse(dateMatch[1].trim());
             if (Number.isFinite(srvMs)) edgeClockSkewSec = Math.round((srvMs - Date.now()) / 1000);
           }
-          const err = new Error(`Edge handshake ${head.split('\r\n')[0]}`);
-          err.retryClockSkew = head.includes('403');
-          return finish(err);
+          handshakeSettled = true;
+          conn.destroy();
+          const err = new Error(`Edge handshake ${statusLine}`);
+          err.is403 = statusLine.includes(' 403 ');
+          err.is429 = statusLine.includes(' 429 ');
+          return reject(err);
         }
-        handshakeDone = true;
+        conn.alive = true;
         const ts = new Date().toString();
         writeWsTextFrame(
           sock,
           `X-Timestamp:${ts}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}`
         );
-        const reqId = crypto.randomBytes(16).toString('hex');
-        const ratePct = Math.round((Math.min(1.6, Math.max(0.75, Number(rate) || 1.15)) - 1) * 100);
-        const rateStr = `${ratePct >= 0 ? '+' : ''}${ratePct}%`;
-        const clampedPitch = Math.max(-15, Math.min(15, Math.trunc(Number(pitchHz) || 0)));
-        const pitchStr = `${clampedPitch >= 0 ? '+' : ''}${clampedPitch}Hz`;
-        const xmlLang = voice.startsWith('ja-')
-          ? 'ja-JP'
-          : (voice.startsWith('en-GB') ? 'en-GB' : (voice.startsWith('en-AU') ? 'en-AU' : 'en-US'));
-        writeWsTextFrame(
-          sock,
-          `X-RequestId:${reqId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${ts}\r\nPath:ssml\r\n\r\n<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="${xmlLang}"><voice name="${voice}"><prosody pitch="${pitchStr}" rate="${rateStr}" volume="+0%">${escapeXml(text)}</prosody></voice></speak>`
-        );
+        if (!handshakeSettled) {
+          handshakeSettled = true;
+          resolve(conn);
+        }
       }
-
-      while (buf.length >= 2) {
-        const opcode = buf[0] & 0x0f;
-        let len = buf[1] & 0x7f;
-        let offset = 2;
-        if (len === 126) {
-          if (buf.length < 4) break;
-          len = buf.readUInt16BE(2);
-          offset = 4;
-        } else if (len === 127) {
-          if (buf.length < 10) break;
-          len = Number(buf.readBigUInt64BE(2));
-          offset = 10;
-        }
-        if (buf.length < offset + len) break;
-        const payload = buf.slice(offset, offset + len);
-        buf = buf.slice(offset + len);
-
-        if (opcode === 1) {
-          if (payload.toString('utf8').includes('Path:turn.end')) {
-            const merged = Buffer.concat(audioChunks);
-            if (merged.length < 200) return finish(new Error('Edge TTS empty audio'));
-            return finish(null, merged);
-          }
-        } else if (opcode === 2) {
-          if (payload.length >= 2) {
-            const hLen = payload.readUInt16BE(0);
-            const audio = payload.slice(2 + hLen);
-            if (audio.length > 0) audioChunks.push(audio);
-          }
-        } else if (opcode === 8) {
-          const merged = Buffer.concat(audioChunks);
-          if (merged.length >= 200) return finish(null, merged);
-          return finish(new Error('Edge TTS closed early'));
-        }
+      if (conn.alive && conn.buf.length > 0) {
+        drainFrames();
       }
     });
 
-    sock.on('error', (err) => finish(err));
+    sock.on('error', (err) => {
+      clearTimeout(hsTimer);
+      conn.alive = false;
+      const idx = edgeIdleSockets.indexOf(conn);
+      if (idx !== -1) edgeIdleSockets.splice(idx, 1);
+      if (!handshakeSettled) {
+        handshakeSettled = true;
+        reject(err);
+      } else if (conn.activeTurn) {
+        const turn = conn.activeTurn;
+        conn.activeTurn = null;
+        turn.finish(err, null, false);
+      }
+    });
+
     sock.on('close', () => {
-      if (!settled) {
-        const merged = Buffer.concat(audioChunks);
-        if (merged.length >= 200) finish(null, merged);
-        else finish(new Error('Edge TTS socket closed'));
+      clearTimeout(hsTimer);
+      conn.alive = false;
+      const idx = edgeIdleSockets.indexOf(conn);
+      if (idx !== -1) edgeIdleSockets.splice(idx, 1);
+      if (!handshakeSettled) {
+        handshakeSettled = true;
+        reject(new Error('Edge WS closed during handshake'));
+      } else if (conn.activeTurn) {
+        const turn = conn.activeTurn;
+        conn.activeTurn = null;
+        const merged = Buffer.concat(turn.audioChunks);
+        if (merged.length >= 200) turn.finish(null, merged, false);
+        else turn.finish(new Error('Edge TTS socket closed'), null, false);
       }
     });
   });
 }
 
-async function synthesizeEdgeNeural(text, voice, rate, pitchHz = 0) {
-  try {
-    return await synthesizeEdgeNeuralOnce(text, voice, rate, pitchHz);
-  } catch (err) {
-    if (err?.retryClockSkew) {
-      return synthesizeEdgeNeuralOnce(text, voice, rate, pitchHz);
+function acquireWarmEdgeConnection() {
+  while (edgeIdleSockets.length > 0) {
+    const conn = edgeIdleSockets.pop();
+    if (conn.idleTimer) {
+      clearTimeout(conn.idleTimer);
+      conn.idleTimer = null;
     }
-    throw err;
+    if (conn.alive && !conn.sock.destroyed) {
+      return conn;
+    }
+    conn.destroy();
   }
+  return null;
+}
+
+function releaseEdgeConnection(conn) {
+  if (!conn || !conn.alive || conn.sock.destroyed) return;
+  if (edgeIdleSockets.length >= EDGE_POOL_MAX_IDLE) {
+    conn.destroy();
+    return;
+  }
+  conn.idleTimer = setTimeout(() => {
+    const idx = edgeIdleSockets.indexOf(conn);
+    if (idx !== -1) edgeIdleSockets.splice(idx, 1);
+    conn.destroy();
+  }, EDGE_IDLE_TTL_MS);
+  if (typeof conn.idleTimer.unref === 'function') conn.idleTimer.unref();
+  edgeIdleSockets.push(conn);
+}
+
+async function runEdgeTurnOnConn(conn, text, voice, rate, pitchHz) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      conn.activeTurn = null;
+      conn.destroy();
+      reject(new Error('Edge TTS turn timeout'));
+    }, 6000);
+
+    conn.activeTurn = {
+      audioChunks: [],
+      finish(err, data, reusable) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (reusable) releaseEdgeConnection(conn);
+        else conn.destroy();
+        if (err) reject(err);
+        else resolve(data);
+      }
+    };
+
+    try {
+      const ts = new Date().toString();
+      const reqId = crypto.randomBytes(16).toString('hex');
+      const ratePct = Math.round((Math.min(1.6, Math.max(0.75, Number(rate) || 1.15)) - 1) * 100);
+      const rateStr = `${ratePct >= 0 ? '+' : ''}${ratePct}%`;
+      const clampedPitch = Math.max(-15, Math.min(15, Math.trunc(Number(pitchHz) || 0)));
+      const pitchStr = `${clampedPitch >= 0 ? '+' : ''}${clampedPitch}Hz`;
+      const xmlLang = voice.startsWith('ja-')
+        ? 'ja-JP'
+        : (voice.startsWith('en-GB') ? 'en-GB' : (voice.startsWith('en-AU') ? 'en-AU' : 'en-US'));
+      writeWsTextFrame(
+        conn.sock,
+        `X-RequestId:${reqId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${ts}\r\nPath:ssml\r\n\r\n<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="${xmlLang}"><voice name="${voice}"><prosody pitch="${pitchStr}" rate="${rateStr}" volume="+0%">${escapeXml(text)}</prosody></voice></speak>`
+      );
+    } catch (err) {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        conn.activeTurn = null;
+        conn.destroy();
+        reject(err);
+      }
+    }
+  });
+}
+
+async function synthesizeEdgeNeural(text, voice, rate, pitchHz = 0) {
+  if (Date.now() < edgeCircuit.openUntil) {
+    throw new Error('Edge TTS circuit open');
+  }
+
+  // 1) Fast path: try an already-warm pooled WebSocket connection (0ms handshake!)
+  const warm = acquireWarmEdgeConnection();
+  if (warm) {
+    try {
+      const buf = await runEdgeTurnOnConn(warm, text, voice, rate, pitchHz);
+      edgeCircuit.consecutiveAuthFails = 0;
+      return buf;
+    } catch (err) {
+      if (err?.message === 'Edge TTS empty audio') throw err;
+      // Stale idle socket dropped by server -> seamlessly fall through to fresh connection
+    }
+  }
+
+  // 2) Cold path with clock-skew (403) & burst rate-limit (429) resilience
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const fresh = await createEdgeWsConnection();
+      const buf = await runEdgeTurnOnConn(fresh, text, voice, rate, pitchHz);
+      edgeCircuit.consecutiveAuthFails = 0;
+      edgeCircuit.openUntil = 0;
+      return buf;
+    } catch (err) {
+      lastErr = err;
+      if (err?.is429 && attempt < 2) {
+        await sleep(200 + attempt * 180 + Math.floor(Math.random() * 90));
+        continue;
+      }
+      if (err?.is403) {
+        if (attempt === 0) continue; // Retry immediately once with Date-synced edgeClockSkewSec
+        edgeCircuit.consecutiveAuthFails += 1;
+        if (edgeCircuit.consecutiveAuthFails >= 3) {
+          edgeCircuit.openUntil = Date.now() + 5 * 60 * 1000;
+        }
+      }
+      break;
+    }
+  }
+  throw lastErr || new Error('Edge TTS failed');
 }
 
 async function handleTTS(req, res, parsedUrl) {
@@ -903,51 +1126,7 @@ async function handleTTS(req, res, parsedUrl) {
   }
 }
 
-// ---------- Conversation Sanitizer & Unified Gemini Failover Engine ----------
-function sanitizeConversationsMap(conversations) {
-  if (!conversations || typeof conversations !== 'object' || Array.isArray(conversations)) {
-    return {};
-  }
-  const cleaned = {};
-  for (const [rawKey, list] of Object.entries(conversations)) {
-    const key = stripControlChars(rawKey, 48);
-    if (!key || !Array.isArray(list)) continue;
-    const valid = [];
-    for (const item of list) {
-      if (!item || typeof item !== 'object') continue;
-      if (item.role === 'user') {
-        const text = stripControlChars(item.text, 1000);
-        if (!text) continue;
-        const entry = {
-          role: 'user',
-          text,
-          check: item.check && typeof item.check === 'object' ? item.check : null
-        };
-        if (valid.length > 0 && valid[valid.length - 1].role === 'user') {
-          valid[valid.length - 1] = entry;
-        } else {
-          valid.push(entry);
-        }
-      } else if (item.role === 'ai') {
-        const jp = stripControlChars(item.jp, 1200);
-        if (!jp) continue;
-        valid.push({
-          role: 'ai',
-          jp,
-          reading: stripControlChars(item.reading, 1200),
-          ko: stripControlChars(item.ko, 1200),
-          suggestions: Array.isArray(item.suggestions)
-            ? item.suggestions.map((s) => stripControlChars(s, 60)).filter(Boolean).slice(0, 3)
-            : []
-        });
-      }
-    }
-    if (valid.length > 0) {
-      cleaned[key] = valid.slice(-60);
-    }
-  }
-  return cleaned;
-}
+// ---------- Unified Gemini Failover Engine ----------
 
 function buildGeminiContents(rawHistory, userMessage, audioPart = null) {
   const turns = [];
@@ -1112,57 +1291,34 @@ async function callGeminiJsonWithFailover({
   throw finalErr;
 }
 
-const CHAT_RESPONSE_SCHEMA = {
-  type: 'OBJECT',
-  required: ['userTranscript', 'check', 'reply', 'suggestions'],
+const BASE_CHECK_SCHEMA = {
+  required: ['status', 'userKo', 'naturalJp', 'naturalReading', 'naturalKo', 'fixPoints', 'reasonKo'],
   properties: {
-    userTranscript: { type: 'STRING' },
-    check: {
-      type: 'OBJECT',
-      required: ['status', 'userKo', 'naturalJp', 'naturalReading', 'naturalKo', 'fixPoints', 'reasonKo'],
-      properties: {
-        status: { type: 'STRING', enum: ['perfect', 'natural', 'fix'] },
-        userKo: { type: 'STRING' },
-        naturalJp: { type: 'STRING' },
-        naturalReading: { type: 'STRING' },
-        naturalKo: { type: 'STRING' },
-        fixPoints: {
-          type: 'ARRAY',
-          items: {
-            type: 'OBJECT',
-            required: ['before', 'after', 'note'],
-            properties: {
-              before: { type: 'STRING' },
-              after: { type: 'STRING' },
-              note: { type: 'STRING' }
-            }
-          }
-        },
-        reasonKo: { type: 'STRING' }
-      }
-    },
-    reply: {
-      type: 'OBJECT',
-      required: ['jp', 'reading', 'ko'],
-      properties: {
-        jp: { type: 'STRING' },
-        reading: { type: 'STRING' },
-        ko: { type: 'STRING' }
-      }
-    },
-    suggestions: {
+    status: { type: 'STRING', enum: ['perfect', 'natural', 'fix'] },
+    userKo: { type: 'STRING' },
+    naturalJp: { type: 'STRING' },
+    naturalReading: { type: 'STRING' },
+    naturalKo: { type: 'STRING' },
+    fixPoints: {
       type: 'ARRAY',
-      items: { type: 'STRING' }
-    }
+      items: {
+        type: 'OBJECT',
+        required: ['before', 'after', 'note'],
+        properties: {
+          before: { type: 'STRING' },
+          after: { type: 'STRING' },
+          note: { type: 'STRING' }
+        }
+      }
+    },
+    reasonKo: { type: 'STRING' }
   }
 };
 
 function buildChatResponseSchema({ lang, hasAudio, includeReading, includeSuggestions }) {
   const isEn = lang === 'en';
-  const checkProps = {
-    ...CHAT_RESPONSE_SCHEMA.properties.check.properties
-  };
-  const checkReq = [...CHAT_RESPONSE_SCHEMA.properties.check.required];
+  const checkProps = { ...BASE_CHECK_SCHEMA.properties };
+  const checkReq = [...BASE_CHECK_SCHEMA.required];
   if (isEn) {
     checkProps.naturalIpa = { type: 'STRING' };
     checkReq.push('naturalIpa');
@@ -1758,36 +1914,6 @@ async function handleApi(req, res, parsedUrl) {
     return sendJson(res, 200, { ...status, enabled: saved.voicevoxEnabled !== false });
   }
 
-  if (req.method === 'GET' && pathname === '/api/state') {
-    if (IS_CLOUD) return sendJson(res, 200, DEFAULT_STATE);
-    const state = readJsonFileSync(PROGRESS_FILE, DEFAULT_STATE);
-    state.conversations = sanitizeConversationsMap(state.conversations);
-    return sendJson(res, 200, state);
-  }
-
-  if (req.method === 'POST' && pathname === '/api/state') {
-    if (IS_CLOUD) return sendJson(res, 200, DEFAULT_STATE);
-    const rl = checkRateLimit(ip, 'local_rw', 120, 60000);
-    if (!rl.allowed) return sendJson(res, 429, { error: '요청이 너무 많습니다.' });
-
-    const body = await readRequestBody(req, 512 * 1024);
-    const current = readJsonFileSync(PROGRESS_FILE, DEFAULT_STATE);
-    const next = {
-      ...current,
-      activePersonaId: typeof body.activePersonaId === 'string' && body.activePersonaId.trim()
-        ? stripControlChars(body.activePersonaId, 48)
-        : current.activePersonaId,
-      autoSpeak: typeof body.autoSpeak === 'boolean' ? body.autoSpeak : Boolean(current.autoSpeak),
-      voiceAutoSend: typeof body.voiceAutoSend === 'boolean' ? body.voiceAutoSend : (current.voiceAutoSend !== false),
-      showMeaning: typeof body.showMeaning === 'boolean' ? body.showMeaning : (current.showMeaning !== false),
-      conversations: body.conversations !== undefined
-        ? sanitizeConversationsMap(body.conversations)
-        : sanitizeConversationsMap(current.conversations)
-    };
-    await writeJsonFileAsync(PROGRESS_FILE, next);
-    return sendJson(res, 200, next);
-  }
-
   if (req.method === 'GET' && pathname === '/api/config') {
     if (IS_CLOUD) return sendJson(res, 200, buildCloudConfigPayload());
     const { saved, effectiveKey, envConfigured } = getEffectiveConfig();
@@ -2010,17 +2136,6 @@ if (!IS_CLOUD) {
     if (fs.existsSync(CONFIG_FILE)) {
       fs.writeFileSync(CONFIG_FILE, JSON.stringify(cachedLocalConfig, null, 2), 'utf8');
     }
-    if (fs.existsSync(PROGRESS_FILE)) {
-      const st = readJsonFileSync(PROGRESS_FILE, DEFAULT_STATE);
-      st.conversations = sanitizeConversationsMap(st.conversations);
-      for (const [k, arr] of Object.entries(st.conversations)) {
-        while (arr.length > 0 && arr[arr.length - 1].role === 'user') {
-          arr.pop();
-        }
-        if (arr.length === 0) delete st.conversations[k];
-      }
-      fs.writeFileSync(PROGRESS_FILE, JSON.stringify(st, null, 2), 'utf8');
-    }
   } catch (e) {
     console.error('[Startup Sanitize]:', e.message);
   }
@@ -2049,6 +2164,9 @@ server.keepAliveTimeout = 5000;
 
 async function gracefulShutdown() {
   server.close();
+  while (edgeIdleSockets.length > 0) {
+    edgeIdleSockets.pop().destroy();
+  }
   try {
     await Promise.allSettled([...writeQueues.values()]);
   } catch (_) {}

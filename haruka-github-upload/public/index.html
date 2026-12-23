@@ -7,39 +7,27 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <title>はるか</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%231D1D1F'/%3E%3Ctext x='32' y='43' text-anchor='middle' font-size='30' font-weight='700' fill='%23FFFFFF' font-family='sans-serif'%3Eは%3C/text%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css" />
-  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;600;700&family=Shippori+Mincho:wght@700;800&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <!-- Evangelion-Inspired Liquid Glass Secret Entrance Gate -->
-  <div id="secretGate" class="secret-gate" role="dialog" aria-modal="true" aria-label="입장 화면">
-    <div class="gate-glass-veil"></div>
-    <div class="gate-stage">
-      <div class="gate-left">
-        <div class="gate-vertical-title" aria-label="はるか">はるか</div>
-      </div>
-      <div class="gate-right">
-        <div class="gate-signature" aria-label="siwol">
-          <span class="gate-ch">s</span><span class="gate-ch">i</span><button id="secretW" class="gate-secret-w" type="button" aria-label="비밀의 문 열기">w</button><span class="gate-ch">o</span><span class="gate-ch">l</span>
-        </div>
-      </div>
-    </div>
-  </div>
-
   <div class="app">
     <!-- Minimal Apple-style Top Bar -->
     <header class="header">
       <div class="header-inner">
         <div class="header-left">
           <button id="btnMenu" class="icon-btn menu-btn" type="button" aria-label="모드 메뉴" title="모드 메뉴">☰</button>
-          <div class="partner-header">
+          <button id="btnPartnerProfile" class="partner-header partner-btn" type="button" title="상대방 프로필 보기">
             <span class="header-avatar" id="headerAvatar">🎧</span>
             <div class="partner-meta">
               <div class="header-name" id="headerName">렌 (レン)</div>
               <div class="header-sub" id="headerSub">도쿄 친구 · 반말</div>
             </div>
-          </div>
+          </button>
         </div>
         <div class="header-actions">
           <div class="lang-switch" id="langSwitch" role="group" aria-label="대화 언어 선택">
@@ -76,8 +64,8 @@
           />
           <div class="input-actions">
             <div class="mic-group">
-              <button id="btnMicStart" class="mic-btn" type="button" title="말하기 시작">🎙️ 시작</button>
-              <button id="btnMicStop" class="mic-btn stop" type="button" title="말하기 끝" disabled>⏹️ 끝</button>
+              <button id="btnMicStart" class="mic-btn" type="button" title="말하기 시작">시작</button>
+              <button id="btnMicStop" class="mic-btn stop" type="button" title="말하기 끝" disabled>끝</button>
             </div>
             <button id="btnSend" class="send-circle" type="submit" aria-label="전송">↑</button>
           </div>
@@ -103,14 +91,6 @@
           <span class="mode-text">
             <strong>자유 대화 (기본)</strong>
             <small>내가 먼저 원하는 주제를 편하게 말해요</small>
-          </span>
-        </button>
-
-        <button class="mode-item" data-mode-action="random_topic" type="button">
-          <span class="mode-icon">🎲</span>
-          <span class="mode-text">
-            <strong>선질문 받기</strong>
-            <small>2,580개 주제 중 AI가 랜덤으로 먼저 물어봐요</small>
           </span>
         </button>
 
@@ -169,6 +149,33 @@
     </nav>
   </div>
 
+  <!-- LinkedIn-Style Liquid Glass Partner Profile Modal -->
+  <div id="profileModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="대화 상대 프로필">
+    <div class="modal-card profile-card">
+      <div class="profile-banner">
+        <button id="btnCloseProfile" class="profile-close" type="button" aria-label="닫기">✕</button>
+      </div>
+      <div class="profile-body">
+        <div class="profile-avatar-wrap" id="profileAvatar"></div>
+        <h2 class="profile-name" id="profileName">렌 (レン)</h2>
+        <div class="profile-role" id="profileRole">도쿄 동네 친구 · 반말</div>
+        <div class="profile-badges" id="profileBadges"></div>
+
+        <div class="profile-section">
+          <div class="profile-label">소개</div>
+          <p class="profile-desc" id="profilePrompt"></p>
+        </div>
+
+        <div class="profile-section">
+          <div class="profile-label">말투 · 스타일</div>
+          <p class="profile-desc" id="profileStyle"></p>
+        </div>
+
+        <button id="btnProfileVoice" class="primary-btn profile-voice-btn" type="button">목소리 미리듣기</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Clean Apple Settings Sheet -->
   <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
@@ -220,7 +227,7 @@
 
         <label class="switch-row">
           <span>말하기 끝나면 바로 전송</span>
-          <input type="checkbox" id="toggleVoiceAutoSend" />
+          <input type="checkbox" id="toggleVoiceAutoSend" checked />
         </label>
 
         <label class="switch-row">

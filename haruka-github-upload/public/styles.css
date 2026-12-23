@@ -17,10 +17,10 @@ html, body {
   margin: 0;
   height: 100%;
   background:
-    radial-gradient(62% 48% at 14% 6%, rgba(168, 206, 255, 0.36) 0%, rgba(255, 255, 255, 0) 68%),
-    radial-gradient(56% 44% at 88% 12%, rgba(224, 204, 255, 0.30) 0%, rgba(255, 255, 255, 0) 66%),
-    radial-gradient(60% 45% at 50% 98%, rgba(196, 232, 255, 0.28) 0%, rgba(255, 255, 255, 0) 68%),
-    linear-gradient(180deg, #F8FAFE 0%, #F2F5FA 100%);
+    radial-gradient(65% 50% at 10% 4%, rgba(146, 197, 255, 0.44) 0%, rgba(255, 255, 255, 0) 68%),
+    radial-gradient(58% 46% at 90% 10%, rgba(214, 188, 255, 0.38) 0%, rgba(255, 255, 255, 0) 66%),
+    radial-gradient(62% 48% at 50% 96%, rgba(168, 224, 255, 0.36) 0%, rgba(255, 255, 255, 0) 68%),
+    linear-gradient(180deg, #F4F7FD 0%, #EAF0F9 100%);
   background-attachment: fixed;
   color: var(--ink);
   font-family: -apple-system, BlinkMacSystemFont, 'Pretendard', 'Noto Sans JP', sans-serif;
@@ -28,154 +28,6 @@ html, body {
 }
 
 .hidden { display: none !important; }
-
-/* ---------- Evangelion-Inspired Liquid Glass Secret Gate ---------- */
-.secret-gate {
-  position: fixed;
-  inset: 0;
-  z-index: 200;
-  background:
-    radial-gradient(55% 45% at 22% 24%, rgba(255, 255, 255, 0.06) 0%, rgba(0, 0, 0, 0) 70%),
-    radial-gradient(50% 45% at 78% 72%, rgba(160, 196, 255, 0.08) 0%, rgba(0, 0, 0, 0) 70%),
-    #050507;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-  transition: opacity 0.85s cubic-bezier(0.22, 1, 0.36, 1),
-              transform 0.95s cubic-bezier(0.22, 1, 0.36, 1),
-              filter 0.85s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.gate-glass-veil {
-  position: absolute;
-  inset: 22px;
-  border-radius: 30px;
-  background: linear-gradient(145deg, rgba(255, 255, 255, 0.045) 0%, rgba(255, 255, 255, 0.01) 50%, rgba(180, 210, 255, 0.03) 100%);
-  backdrop-filter: blur(22px) saturate(140%);
-  -webkit-backdrop-filter: blur(22px) saturate(140%);
-  border: 1px solid rgba(255, 255, 255, 0.11);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 24px 80px rgba(0, 0, 0, 0.65);
-  pointer-events: none;
-  transition: transform 0.9s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.8s ease;
-}
-
-.gate-stage {
-  position: relative;
-  z-index: 2;
-  width: min(760px, 86vw);
-  height: min(560px, 78dvh);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 clamp(18px, 6vw, 64px);
-}
-
-.gate-left {
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
-}
-
-.gate-vertical-title {
-  writing-mode: vertical-rl;
-  text-orientation: upright;
-  font-family: 'Shippori Mincho', serif;
-  font-weight: 800;
-  font-size: clamp(4.2rem, 11.5vw, 7.6rem);
-  line-height: 1;
-  letter-spacing: 0.06em;
-  color: #FFFFFF;
-  transform: scaleX(0.82);
-  transform-origin: left center;
-  text-shadow: 0 0 36px rgba(255, 255, 255, 0.18), 0 8px 30px rgba(0, 0, 0, 0.7);
-  user-select: none;
-}
-
-.gate-right {
-  display: flex;
-  align-items: flex-end;
-  align-self: flex-end;
-  padding-bottom: clamp(24px, 7vh, 56px);
-}
-
-.gate-signature {
-  display: inline-flex;
-  align-items: center;
-  font-family: 'Shippori Mincho', serif;
-  font-weight: 700;
-  font-size: clamp(1.25rem, 2.8vw, 1.9rem);
-  letter-spacing: 0.38em;
-  color: rgba(255, 255, 255, 0.86);
-  transform: scaleX(0.88);
-  user-select: none;
-}
-
-.gate-ch {
-  display: inline-block;
-}
-
-.gate-secret-w {
-  appearance: none;
-  border: none;
-  background: transparent;
-  padding: 8px 4px;
-  margin: -8px -4px;
-  font: inherit;
-  letter-spacing: inherit;
-  color: rgba(255, 255, 255, 0.92);
-  cursor: pointer;
-  border-radius: 10px;
-  transition: color 0.25s ease, text-shadow 0.25s ease, transform 0.25s ease, background 0.25s ease;
-}
-
-.gate-secret-w:hover,
-.gate-secret-w:focus-visible {
-  outline: none;
-  color: #FFFFFF;
-  background: rgba(255, 255, 255, 0.08);
-  text-shadow: 0 0 18px rgba(180, 220, 255, 0.9), 0 0 34px rgba(255, 255, 255, 0.55);
-  transform: scale(1.08);
-}
-
-.secret-gate.opening {
-  opacity: 0;
-  transform: scale(1.06);
-  filter: blur(22px);
-  pointer-events: none;
-}
-
-.secret-gate.opening .gate-glass-veil {
-  transform: scale(1.12);
-  opacity: 0;
-}
-
-@media (max-width: 640px) {
-  .gate-glass-veil {
-    inset: 12px;
-    border-radius: 22px;
-  }
-
-  .gate-stage {
-    width: 88vw;
-    height: 76dvh;
-    padding: 0 18px;
-  }
-
-  .gate-vertical-title {
-    font-size: clamp(3.8rem, 17vw, 5.2rem);
-  }
-
-  .gate-signature {
-    font-size: 1.35rem;
-    letter-spacing: 0.32em;
-  }
-
-  .gate-secret-w {
-    padding: 12px 6px;
-    margin: -12px -6px;
-  }
-}
 
 .app {
   display: flex;
@@ -222,6 +74,25 @@ html, body {
   align-items: center;
   gap: 10px;
   min-width: 0;
+}
+
+.partner-btn {
+  border: none;
+  background: transparent;
+  padding: 4px 8px 4px 4px;
+  border-radius: 999px;
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+  transition: background 0.16s ease, transform 0.14s ease;
+}
+
+.partner-btn:hover {
+  background: rgba(255, 255, 255, 0.6);
+}
+
+.partner-btn:active {
+  transform: scale(0.98);
 }
 
 .header-avatar {
@@ -502,7 +373,15 @@ html, body {
 .ai-content {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.66) 0%, rgba(255, 255, 255, 0.44) 100%);
+  backdrop-filter: blur(24px) saturate(190%);
+  -webkit-backdrop-filter: blur(24px) saturate(190%);
+  border: 1px solid rgba(255, 255, 255, 0.88);
+  box-shadow: 0 8px 26px rgba(15, 23, 42, 0.055), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  border-radius: 22px;
+  border-top-left-radius: 7px;
+  padding: 13px 16px;
 }
 
 .ai-meta-tag {
@@ -521,9 +400,10 @@ html, body {
 
 .crisis-card {
   width: 100%;
-  max-width: 360px;
-  background: var(--surface);
-  border: 1px solid var(--line);
+  max-width: 340px;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.06);
   border-radius: 16px;
   overflow: hidden;
   margin-bottom: 6px;
@@ -532,9 +412,8 @@ html, body {
 .crisis-img {
   display: block;
   width: 100%;
-  aspect-ratio: 1 / 1;
-  max-height: 220px;
-  object-fit: cover;
+  height: auto;
+  object-fit: contain;
   background: #FFFFFF;
 }
 
@@ -588,8 +467,8 @@ html, body {
 .tmi-img {
   display: block;
   width: 100%;
-  aspect-ratio: 16 / 10;
-  object-fit: cover;
+  height: auto;
+  object-fit: contain;
   image-rendering: auto;
 }
 
@@ -787,6 +666,17 @@ html, body {
   color: #FFFFFF;
 }
 
+.persona-pill.starter-pill {
+  background: rgba(0, 122, 255, 0.1);
+  border-color: rgba(0, 122, 255, 0.24);
+  color: var(--accent);
+}
+
+.persona-pill.starter-pill:hover {
+  background: rgba(0, 122, 255, 0.18);
+  color: var(--accent);
+}
+
 .input-pill {
   display: flex;
   align-items: center;
@@ -820,22 +710,25 @@ html, body {
 .chat-input::placeholder { color: var(--ink-3); }
 
 .mic-btn {
-  border: none;
-  background: #FFFFFF;
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  background: rgba(255, 255, 255, 0.72);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   color: var(--ink);
   height: 36px;
-  padding: 0 12px;
+  padding: 0 15px;
   border-radius: 999px;
   font-family: inherit;
-  font-size: 0.8rem;
+  font-size: 0.82rem;
   font-weight: 600;
+  letter-spacing: -0.01em;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  justify-content: center;
   white-space: nowrap;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
-  transition: background 0.15s, color 0.15s, opacity 0.15s;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  transition: background 0.15s, color 0.15s, opacity 0.15s, transform 0.12s;
 }
 
 .mic-btn:hover:not(:disabled) {
@@ -961,10 +854,6 @@ html, body {
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.06);
 }
 
-.mode-item.soon {
-  opacity: 0.65;
-}
-
 .mode-icon {
   font-size: 1.25rem;
   line-height: 1.2;
@@ -991,15 +880,6 @@ html, body {
   font-size: 0.74rem;
   color: var(--ink-2);
   line-height: 1.4;
-}
-
-.soon-badge {
-  font-size: 0.66rem;
-  font-weight: 700;
-  color: var(--ink-2);
-  background: rgba(0, 0, 0, 0.07);
-  padding: 1px 6px;
-  border-radius: 999px;
 }
 
 .mode-group {
@@ -1065,6 +945,127 @@ html, body {
 
 .mode-sub-btn:hover {
   opacity: 0.9;
+}
+
+/* ---------- LinkedIn-Style Liquid Glass Partner Profile Card ---------- */
+.profile-card {
+  max-width: 390px;
+}
+
+.profile-banner {
+  height: 92px;
+  background:
+    radial-gradient(70% 100% at 15% 20%, rgba(120, 185, 255, 0.55), transparent 70%),
+    radial-gradient(65% 100% at 88% 15%, rgba(196, 165, 255, 0.52), transparent 70%),
+    linear-gradient(135deg, #E8F1FF 0%, #F2ECFF 100%);
+  position: relative;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.7);
+}
+
+.profile-close {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.85);
+  background: rgba(255, 255, 255, 0.65);
+  backdrop-filter: blur(12px);
+  color: var(--ink);
+  font-size: 0.9rem;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.profile-body {
+  padding: 0 22px 22px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  overflow-y: auto;
+}
+
+.profile-avatar-wrap {
+  width: 118px;
+  height: 118px;
+  margin-top: -58px;
+  border-radius: 50%;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.9);
+  border: 4px solid rgba(255, 255, 255, 0.96);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 3rem;
+  position: relative;
+  z-index: 2;
+}
+
+.profile-name {
+  margin: 12px 0 3px;
+  font-size: 1.22rem;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.profile-role {
+  font-size: 0.84rem;
+  color: var(--ink-2);
+  font-weight: 500;
+}
+
+.profile-badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.profile-badge {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--accent);
+  background: rgba(0, 122, 255, 0.1);
+  border: 1px solid rgba(0, 122, 255, 0.16);
+  padding: 4px 10px;
+  border-radius: 999px;
+}
+
+.profile-section {
+  width: 100%;
+  margin-top: 12px;
+  background: rgba(255, 255, 255, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.88);
+  border-radius: 16px;
+  padding: 12px 14px;
+  text-align: left;
+}
+
+.profile-label {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--ink-2);
+  margin-bottom: 4px;
+  letter-spacing: 0.02em;
+}
+
+.profile-desc {
+  margin: 0;
+  font-size: 0.84rem;
+  line-height: 1.55;
+  color: var(--ink);
+}
+
+.profile-voice-btn {
+  margin-top: 14px;
+  width: 100%;
 }
 
 /* Settings Modal */
@@ -1413,110 +1414,7 @@ html, body {
     font-size: 0.9rem;
   }
 
-  .ai-meta-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  align-self: flex-start;
-  font-size: 0.7rem;
-  font-weight: 700;
-  color: var(--accent);
-  background: rgba(0, 122, 255, 0.09);
-  padding: 2px 8px;
-  border-radius: 999px;
-  margin-bottom: 2px;
-}
-
-.crisis-card {
-  width: 100%;
-  max-width: 360px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 16px;
-  overflow: hidden;
-  margin-bottom: 6px;
-}
-
-.crisis-img {
-  display: block;
-  width: 100%;
-  aspect-ratio: 1 / 1;
-  max-height: 220px;
-  object-fit: cover;
-  background: #FFFFFF;
-}
-
-.crisis-fallback {
-  display: none;
-  align-items: center;
-  gap: 12px;
-  padding: 14px 16px;
-  background: linear-gradient(135deg, #FFF7ED 0%, #F5F5F7 100%);
-  border-bottom: 1px solid var(--line);
-}
-
-.crisis-fallback-emoji {
-  font-size: 2rem;
-  line-height: 1;
-}
-
-.crisis-fallback-title {
-  font-size: 0.8rem;
-  font-weight: 700;
-  color: var(--ink);
-}
-
-.crisis-fallback-sub {
-  font-size: 0.72rem;
-  color: var(--ink-2);
-  margin-top: 2px;
-}
-
-.crisis-mission {
-  padding: 10px 13px;
-  font-size: 0.81rem;
-  line-height: 1.5;
-  color: var(--ink);
-  background: #FFFFFF;
-}
-
-.tmi-card {
-  width: 100%;
-  max-width: 360px;
-  background: rgba(255, 255, 255, 0.72);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
-  border: 1px solid rgba(255, 255, 255, 0.9);
-  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.07);
-  border-radius: 16px;
-  overflow: hidden;
-  margin-bottom: 6px;
-}
-
-.tmi-img {
-  display: block;
-  width: 100%;
-  aspect-ratio: 16 / 10;
-  object-fit: cover;
-  image-rendering: auto;
-}
-
-.tmi-caption {
-  padding: 9px 13px;
-  font-size: 0.8rem;
-  font-weight: 700;
-  color: var(--ink);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.crisis-mission strong {
-  color: var(--red);
-  margin-right: 4px;
-}
-
-.ai-jp {
+  .ai-jp {
     font-size: 0.98rem;
     line-height: 1.6;
   }

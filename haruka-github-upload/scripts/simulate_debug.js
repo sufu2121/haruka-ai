@@ -236,49 +236,34 @@ async function run() {
       return `${r.status} in ${elapsed}ms`;
     });
 
-    // --- 6. State Persistence: Reading/Suggestions Preservation & Concurrency ---
-    await test('POST /api/state collapses orphan user bubbles & preserves reading + suggestions', async () => {
-      const payload = {
-        activePersonaId: 'friend_ren',
-        conversations: {
-          friend_ren: [
-            { role: 'ai', jp: 'やっほー！', reading: 'やっほー！', ko: '야호!', suggestions: ['元気だよ', '眠い〜'] },
-            { role: 'user', text: 'orphan 1', check: null },
-            { role: 'user', text: 'orphan 2', check: null },
-            { role: 'ai', jp: 'マジで？', reading: 'まじで？', ko: '진짜?', suggestions: ['うん！'] }
-          ]
-        }
-      };
-      const r = await fetch(`${BASE}/api/state`, {
+    // --- 6. Legacy Endpoint Removal & Concurrent Config Write Atomicity ---
+    await test('Removed legacy /api/state returns clean 404 Not Found', async () => {
+      const r1 = await fetch(`${BASE}/api/state`);
+      const r2 = await fetch(`${BASE}/api/state`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+        body: JSON.stringify({ activePersonaId: 'friend_ren' })
       });
-      assert(r.status === 200, `status ${r.status}`);
-      const d = await r.json();
-      const conv = d.conversations.friend_ren;
-      assert(conv.length === 3, `expected 3 turns got ${conv.length}`);
-      assert(conv[0].reading === 'やっほー！' && conv[0].suggestions.length === 2, 'lost reading or suggestions!');
-      assert(conv[1].text === 'orphan 2', 'failed to collapse consecutive user turns');
+      assert(r1.status === 404 && r2.status === 404, `expected 404 got ${r1.status}/${r2.status}`);
     });
 
     for (let b = 1; b <= 5; b++) {
-      await test(`Concurrent state write stress burst #${b} (6x parallel)`, async () => {
+      await test(`Concurrent config write stress burst #${b} (6x parallel)`, async () => {
         const resps = await Promise.all(
           Array.from({ length: 6 }, (_, k) =>
-            fetch(`${BASE}/api/state`, {
+            fetch(`${BASE}/api/config`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
-                activePersonaId: k % 2 === 0 ? 'friend_ren' : 'teacher_haruka',
-                autoSpeak: true
+                speechRate: k % 2 === 0 ? 1.15 : 1.2,
+                voicevoxEnabled: true
               })
             })
           )
         );
-        assert(resps.every((r) => r.status === 200), 'concurrent write failed');
-        const disk = JSON.parse(fs.readFileSync(PROG_PATH, 'utf8'));
-        assert(typeof disk.activePersonaId === 'string', 'corrupted JSON on disk');
+        assert(resps.every((r) => r.status === 200), 'concurrent config write failed');
+        const disk = JSON.parse(fs.readFileSync(CFG_PATH, 'utf8'));
+        assert(typeof disk.speechRate === 'number', 'corrupted config JSON on disk');
       });
     }
 

@@ -209,7 +209,7 @@ window.KOTOBA_DATA = {
       prompt: 'An insightful conversation partner who loves discussing tech, society, books, movies, and big ideas.',
       defaultOpening: {
         jp: "I've been thinking lately—do you think AI will make learning foreign languages less necessary, or even more valuable?",
-        reading: '아이브 빈 띵킹 레이틀리—두 유 띵크 에이아이가 메이크 러닝 포린 랭귀지스 레스 네서서리, 오어 이븐 모어 밸류어블?',
+        reading: '아이브 빈 띵킹 레이틀리—두 유 띵크 에이아이 윌 메이크 러닝 포린 랭귀지스 레스 네서서리, 오어 이븐 모어 밸류어블?',
         ko: '요즘 이런 생각이 들던데, AI가 발전하면 외국어를 배우는 게 덜 필요해질까요, 아니면 오히려 더 가치 있어질까요?',
         suggestions: ['Human connection still matters', 'AI is a great learning tool', 'Both sides have a point']
       }
