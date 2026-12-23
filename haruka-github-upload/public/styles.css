@@ -948,12 +948,16 @@ html, body {
 }
 
 /* ---------- LinkedIn-Style Liquid Glass Partner Profile Card ---------- */
-.profile-card {
+.modal-card.profile-card {
   max-width: 390px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
 }
 
 .profile-banner {
   height: 92px;
+  flex-shrink: 0;
   background:
     radial-gradient(70% 100% at 15% 20%, rgba(120, 185, 255, 0.55), transparent 70%),
     radial-gradient(65% 100% at 88% 15%, rgba(196, 165, 255, 0.52), transparent 70%),
@@ -986,13 +990,14 @@ html, body {
   flex-direction: column;
   align-items: center;
   text-align: center;
-  overflow-y: auto;
+  overflow: visible;
 }
 
 .profile-avatar-wrap {
   width: 118px;
   height: 118px;
-  margin-top: -58px;
+  flex-shrink: 0;
+  margin-top: -54px;
   border-radius: 50%;
   overflow: hidden;
   background: rgba(255, 255, 255, 0.9);
@@ -1496,7 +1501,8 @@ html, body {
     padding: 0;
   }
 
-  .modal-card {
+  .modal-card,
+  .modal-card.profile-card {
     max-width: 100%;
     border-radius: 22px 22px 0 0;
     max-height: 90dvh;
